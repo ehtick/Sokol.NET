@@ -54,9 +54,11 @@ namespace GameEditor.Framework.ECS.Components
         {
             // Extract rotation matrix entries for M = Ry * Rx * Rz (row-vector convention)
             Matrix4x4 m = Matrix4x4.CreateFromQuaternion(q);
-            float pitch = MathF.Asin(Math.Clamp(-m.M32, -1f, 1f));
+            // atan2, not asin(-M32): asin turns float rounding near ±1 into ~0.03° (-90 read back as -89.98).
+            float cosPitch = MathF.Sqrt(m.M12 * m.M12 + m.M22 * m.M22);
+            float pitch = MathF.Atan2(-m.M32, cosPitch);
             float yaw, roll;
-            if (MathF.Abs(m.M32) < 0.9999f)
+            if (cosPitch > 1e-5f)   // only true gimbal lock merges yaw and roll (a 0.9999 threshold dropped roll within 0.8° of ±90°)
             {
                 yaw  = MathF.Atan2(m.M31, m.M33);
                 roll = MathF.Atan2(m.M12, m.M22);
@@ -99,6 +101,12 @@ namespace GameEditor.Framework.ECS.Components
         public bool Visible;
         public bool ReceivesShadows;
         public bool CastsShadows;
+        /// <summary>Baked into the lightmaps and lit by them (M8a, docs BAKED_GI_DESIGN.md; the reference editor's Contribute
+        /// Global Illumination / Static flag).</summary>
+        public bool ContributeGI;
+        private float _scaleInLightmapLess1;   // stored less 1: a renderer made without it has the default 1
+        /// <summary>This renderer's share of lightmap texels against the scene's resolution (1 = as set).</summary>
+        public float ScaleInLightmap { readonly get => _scaleInLightmapLess1 + 1f; set => _scaleInLightmapLess1 = value - 1f; }
     }
 
     public struct CameraComponent
@@ -110,9 +118,22 @@ namespace GameEditor.Framework.ECS.Components
         public bool IsOrthographic;
         public float OrthoSize;   // half-height in world units (ortho mode only)
         public bool Enabled;      // when false the camera does not render
+        /// <summary>The picture's edges smoothed (G8.9c, the reference editor's camera Anti-aliasing): None or FXAA. The Game
+        /// view and a built game; never the Scene view.</summary>
+        public AntiAliasing AntiAliasing;
     }
 
+    /// <summary>A camera's anti-aliasing (G8.9c).</summary>
+    public enum AntiAliasing : byte { None, Fxaa }
+
     public enum LightType { Directional, Point, Spot }
+
+    /// <summary>
+    /// How a light takes part in baked lighting (M8a, the reference editor's light Mode): Realtime - drawn every frame, not
+    /// baked; Mixed - drawn every frame, its bounce baked; Baked - its light and bounce baked, not drawn on lightmapped
+    /// surfaces.
+    /// </summary>
+    public enum LightMode : byte { Realtime, Mixed, Baked }
 
     public struct LightComponent
     {
@@ -124,6 +145,11 @@ namespace GameEditor.Framework.ECS.Components
         public float OuterAngle;  // spot only — half-angle of outer cone, degrees (default 35)
         public bool CastsShadows;
         public bool Enabled;      // when false the light does not contribute to scene lighting
+        /// <summary>Realtime (default), Mixed or Baked (M8a).</summary>
+        public LightMode Mode;
+        private float _indirectMultiplierLess1;   // stored less 1: a light made without it has the default 1
+        /// <summary>Its bounced light's strength in the bake (1 = physical; 0 = no bounce).</summary>
+        public float IndirectMultiplier { readonly get => _indirectMultiplierLess1 + 1f; set => _indirectMultiplierLess1 = value - 1f; }
     }
 
     public struct RigidbodyComponent
@@ -194,6 +220,14 @@ namespace GameEditor.Framework.ECS.Components
         public ushort Layer;
         /// <summary>Bitmask of layers this character collides with.</summary>
         public ushort LayerMask;
+        /// <summary>The highest step it walks up without a jump, in metres (Virtual mode; 0 = none). Phase H E2.</summary>
+        public float StepUp;
+        /// <summary>How far down it keeps to the floor walking off a small step or down a slope, in metres (Virtual mode;
+        /// 0 = it leaves the floor and falls). Phase H E2.</summary>
+        public float StickToFloor;
+        /// <summary>The capsule's height while crouched, in metres (Virtual mode; 0 = it does not crouch). Standing up again
+        /// waits until there is room above. Phase H E2.</summary>
+        public float CrouchHeight;
 
         public static CharacterComponent Default => new CharacterComponent
         {
@@ -209,6 +243,9 @@ namespace GameEditor.Framework.ECS.Components
             ShapeOffset        = Vector3.Zero,
             Layer              = 1,
             LayerMask          = 0xFFFF,
+            StepUp             = 0.4f,    // Jolt's own defaults: a character made before E2 moves as it did
+            StickToFloor       = 0.5f,
+            CrouchHeight       = 0f,
         };
     }
 
@@ -217,6 +254,9 @@ namespace GameEditor.Framework.ECS.Components
         public string TypeName;
         /// <summary>Serialized public field values, keyed by field name. Null = no overrides.</summary>
         public Dictionary<string, string>? Properties;
+        /// <summary>The fields of type <see cref="Frent.Entity"/> that point to another entity of the scene, keyed by
+        /// field name ("Refs" in the scene file, as scene ids). Null = none.</summary>
+        public Dictionary<string, Frent.Entity>? Refs;
     }
 
     public struct ScriptCollectionComponent
@@ -271,6 +311,8 @@ namespace GameEditor.Framework.ECS.Components
         public float MaxHandBrakeTorque;
         /// <summary>Whether this wheel is driven by the differential.</summary>
         public bool IsDriven;
+        /// <summary>Maximum brake torque in N·m (0 = Jolt's 1500).</summary>
+        public float MaxBrakeTorque;
     }
 
     /// <summary>
@@ -284,6 +326,9 @@ namespace GameEditor.Framework.ECS.Components
         public VehicleType Type;
         /// <summary>Half-extents of the chassis box shape (metres).</summary>
         public System.Numerics.Vector3 ChassisHalfExtent;
+        /// <summary>Where the chassis box's middle is in the body's space (metres; 0 = at the body's origin). A model whose
+        /// origin is on the ground has its box raised by this; the wheels' positions stay in the body's space.</summary>
+        public System.Numerics.Vector3 ChassisCenter;
         /// <summary>Chassis mass in kg.</summary>
         public float Mass;
         /// <summary>Y offset for the chassis centre-of-mass (negative lowers CoM for stability).</summary>
@@ -295,6 +340,24 @@ namespace GameEditor.Framework.ECS.Components
         /// <summary>Maximum allowed pitch/roll angle in radians (keeps vehicle from tipping too far).</summary>
         public float MaxRollAngle;
         public float Friction;
+        // ── The drivetrain (Jolt's WheeledVehicleController; every 0 / empty = Jolt's own default) ──
+        /// <summary>Engine speed range, revolutions a minute (0 = Jolt's 1000 / 6000).</summary>
+        public float MinRPM, MaxRPM;
+        /// <summary>Forward gear ratios, first gear first (empty = Jolt's 2.66, 1.78, 1.3, 1.0, 0.74).</summary>
+        public float[] GearRatios;
+        /// <summary>Reverse gear ratio, negative (0 = Jolt's -2.9).</summary>
+        public float ReverseRatio;
+        /// <summary>The automatic gearbox shifts up above / down below these engine speeds (0 = Jolt's 4000 / 2000).</summary>
+        public float ShiftUpRPM, ShiftDownRPM;
+        /// <summary>Gears changed by the game (SceneManager.SetVehicleGear) instead of the automatic gearbox.</summary>
+        public bool ManualGears;
+        /// <summary>Final drive ratio of each differential (0 = Jolt's 3.42).</summary>
+        public float DifferentialRatio;
+        /// <summary>Limited slip: the most the faster wheel of an axle may spin relative to the slower one (0 = Jolt's 1.4;
+        /// higher is more open, 1 is locked).</summary>
+        public float LimitedSlipRatio;
+        /// <summary>Anti-roll bar stiffness, N·m a radian of body roll (0 = Jolt's 1000).</summary>
+        public float AntiRollStiffness;
         public VehicleWheelSettings[] Wheels;
         public ushort Layer;
         public ushort LayerMask;
@@ -402,5 +465,42 @@ namespace GameEditor.Framework.ECS.Components
     {
         public Entity VehicleEntity;
         public int    WheelIndex;
+        /// <summary>The wheel model's axle is its X axis (most car models); off: its Y axis (a cylinder, as in Jolt's demos).</summary>
+        public bool   AxleX;
+    }
+
+    /// <summary>
+    /// Scene-file component blocks this build neither knows nor has a registered extension for
+    /// (e.g. plugin data opened without the plugin). SceneSerializer writes them back verbatim.
+    /// </summary>
+    public struct PreservedComponents
+    {
+        /// <summary>Component key → raw JSON value, in file order.</summary>
+        public Dictionary<string, string> Blocks;
+    }
+
+    /// <summary>
+    /// On every entity that belongs to an instance of a prefab: which instance, and which entity of the
+    /// prefab it stands for. The scene file stores such an entity as that address plus the values that
+    /// differ from the prefab (see <c>SceneSerializer</c> and <c>PrefabLibrary</c>).
+    /// </summary>
+    public struct PrefabLink
+    {
+        /// <summary>The instance's root entity; the entity itself on the root.</summary>
+        public Entity Root;
+        /// <summary>On the root only: the prefab's key, its path below Assets ("Prefabs/Enemy.prefab").</summary>
+        public string? Asset;
+        /// <summary>The entity's address inside the prefab: empty for the root, else the prefab's entity id,
+        /// preceded by the id of each nested instance's root on the way down.</summary>
+        public int[] Path;
+        /// <summary>The prefab could not be loaded: the entity holds only a name and a place, and
+        /// <see cref="Raw"/> is written back as it is, so nothing is lost when the file returns.</summary>
+        public bool Missing;
+        /// <summary>The scene file's entry of a <see cref="Missing"/> entity.</summary>
+        public string? Raw;
+        /// <summary>Members of the entry's "src" object this build does not know (<c>"key":value,…</c>), written back.</summary>
+        public string? Extra;
+
+        public readonly bool IsRoot => Asset != null;
     }
 }

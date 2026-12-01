@@ -8,6 +8,17 @@
 //   [i*4+2] ColorIntensity : xyz=color     w=intensity
 //   [i*4+3] SpotShadow     : x=innerCos  y=outerCos  z=shadowIdx  w=pad
 
+// A shadow map's depth compare. D3D11: at level 0 (SampleCmpLevelZero, no gradients). The default compare is SampleCmp,
+// which needs gradients, so fxc (d3dcompiler_47) must unroll every loop around it - the PCF loops and the light loop,
+// whose sizes are uniforms - and it failed ("unable to unroll loop") or crashed (access violation in D3DCompile, the
+// cascade shadow). The shadow maps have one mip, so both read the same; the other backends keep texture().
+#if SOKOL_HLSL
+#extension GL_EXT_texture_shadow_lod : require
+#define SHADOW_CMP(tex, smp, c) textureLod(sampler2DArrayShadow(tex, smp), (c), 0.0)
+#else
+#define SHADOW_CMP(tex, smp, c) texture(sampler2DArrayShadow(tex, smp), (c))
+#endif
+
 float get_range_attenuation(float range, float distance)
 {
     if (range < 0.0) return 1.0;
@@ -17,12 +28,15 @@ float get_range_attenuation(float range, float distance)
 // Returns vec4(lightDir.xyz, attenuation).
 vec4 getLightDirectionAndAttenuation(int i, vec3 frag_pos)
 {
-    vec3  pos       = lights_data[i*4+0].xyz;
-    float ltype     = lights_data[i*4+0].w;
-    vec3  dir       = lights_data[i*4+1].xyz;
-    float range     = lights_data[i*4+1].w;
-    float innerCos  = lights_data[i*4+3].x;
-    float outerCos  = lights_data[i*4+3].y;
+    vec4  pt        = LIGHT_DATA(i, 0);   // the uniform block, or Forward+'s texture (pbr_fs_uniforms.glsl)
+    vec4  dr        = LIGHT_DATA(i, 1);
+    vec4  ss        = LIGHT_DATA(i, 3);
+    vec3  pos       = pt.xyz;
+    float ltype     = pt.w;
+    vec3  dir       = dr.xyz;
+    float range     = dr.w;
+    float innerCos  = ss.x;
+    float outerCos  = ss.y;
 
     vec3  l = vec3(0.0);
     float att = 1.0;
@@ -93,38 +107,39 @@ float sampleCsmShadow(vec3 worldPos, float view_depth, float ndotl)
 #else
     float receiver = ndc.z;
 #endif
-    // Depth bias — now SMALL because the normal-offset bias (pbr.glsl VS, CSM_NORMAL_OFFSET)
-    // carries most of the anti-acne work spatially. A large depth bias caused peter-panning
-    // (a close occluder's shadow dropping off the receiver), so the slope term is kept light;
-    // csm_bias is the near-perpendicular floor. If acne returns, raise CSM_NORMAL_OFFSET first.
+    // Depth bias — SMALL because the normal-offset bias (pbr.glsl VS, csm_normal_offsets) carries most of the
+    // anti-acne work spatially. Both are sizes in texels of the cascade (RenderingServer.ShadowBiasTexels,
+    // ShadowNormalOffsetTexels), not fixed numbers: a fixed depth bias grew with the map's depth range (100 m
+    // and more) - a lit ring between a ball and its shadow. If acne returns, raise the normal offset first.
     float slope    = clamp(1.0 - ndotl, 0.0, 1.0);
-    float bias     = max(csm_bias, 0.0025 * slope);
+    const float CSM_SLOPE_BIAS = 2.0;   // a surface turned from the light: up to 3x the bias
+    float bias     = csm_cascade_bias[cascade] * (1.0 + CSM_SLOPE_BIAS * slope);
     float slice    = float(cascade);
 
     vec2 texel = 1.0 / vec2(textureSize(sampler2DArray(shadow_atlas, shadow_atlas_smp), 0).xy);
 
-    if (csm_pcf_taps >= 25) {
-        float vis = 0.0;
-        for (int y = -2; y <= 2; y++)
-        for (int x = -2; x <= 2; x++) {
-            vec2 s = uv + vec2(float(x), float(y)) * texel * 1.5;
-            vis += texture(sampler2DArrayShadow(shadow_atlas, shadow_atlas_smp),
-                           vec4(s, slice, receiver - bias));
-        }
-        return vis / 25.0;
-    } else if (csm_pcf_taps >= 9) {
-        float vis = 0.0;
-        for (int y = -1; y <= 1; y++)
-        for (int x = -1; x <= 1; x++) {
-            vec2 s = uv + vec2(float(x), float(y)) * texel;
-            vis += texture(sampler2DArrayShadow(shadow_atlas, shadow_atlas_smp),
-                           vec4(s, slice, receiver - bias));
-        }
-        return vis / 9.0;
+    // 1 tap, or 3×3 / 5×5 in one loop whose size is a uniform (pcfR: 1 or 2) - the compiler cannot unroll it. The two
+    // kernels written as fixed loops were unrolled and sat in the program whichever ran: on a phone's GPU (Adreno 618) a
+    // shadowed surface's every pixel was slower for them, a full-screen one 23 ms a frame.
+    float vis;
+    if (csm_pcf_taps < 9) {
+        vis = SHADOW_CMP(shadow_atlas, shadow_atlas_smp, vec4(uv, slice, receiver - bias));
     } else {
-        return texture(sampler2DArrayShadow(shadow_atlas, shadow_atlas_smp),
-                       vec4(uv, slice, receiver - bias));
+        int   pcfR    = csm_pcf_taps >= 25 ? 2 : 1;
+        float pcfStep = csm_pcf_taps >= 25 ? 1.5 : 1.0;
+        vis = 0.0;
+        for (int y = -pcfR; y <= pcfR; y++)
+        for (int x = -pcfR; x <= pcfR; x++) {
+            vec2 s = uv + vec2(float(x), float(y)) * texel * pcfStep;
+            vis += SHADOW_CMP(shadow_atlas, shadow_atlas_smp, vec4(s, slice, receiver - bias));
+        }
+        vis /= float((2 * pcfR + 1) * (2 * pcfR + 1));
     }
+    // The shadow distance's last part: the sun's shadow fades out to the last split (none beyond it).
+    float fadeEnd = csm_split_depths[CSM_CASCADES - 1];
+    if (fadeEnd > csm_fade_start)
+        vis = mix(vis, 1.0, clamp((view_depth - csm_fade_start) / (fadeEnd - csm_fade_start), 0.0, 1.0));
+    return vis;
 }
 #endif  // CSM_CASCADES > 0
 
@@ -140,7 +155,7 @@ float sampleCsmShadow(vec3 worldPos, float view_depth, float ndotl)
 float sample_spot_shadow(float atlas_slice, vec3 worldPos, vec3 nrm)
 {
     int local = int(atlas_slice) - 4;
-    if (local < 0 || local >= 8) return 1.0;
+    if (local < 0 || local >= SPOT_SHADOW_VEC4S / 4) return 1.0;
 
     int b = local * 4;
     mat4 spot_vp = mat4(
@@ -166,8 +181,7 @@ float sample_spot_shadow(float atlas_slice, vec3 worldPos, vec3 nrm)
     for (int y = -1; y <= 1; y++)
     for (int x = -1; x <= 1; x++) {
         vec2 suv = uv + vec2(float(x), float(y)) * texel * 2.5;
-        vis += texture(sampler2DArrayShadow(shadow_atlas, shadow_atlas_smp),
-                       vec4(suv, atlas_slice, receiver - bias));
+        vis += SHADOW_CMP(shadow_atlas, shadow_atlas_smp, vec4(suv, atlas_slice, receiver - bias));
     }
     return vis / 9.0;
 }
@@ -180,11 +194,14 @@ float sample_spot_shadow(float atlas_slice, vec3 worldPos, vec3 nrm)
 // pbr_fs_uniforms.glsl. Sampling code below is identical regardless of binding.
 float sample_point_shadow(int point_slot, vec3 light_pos, vec3 worldPos, vec3 nrm)
 {
-    if (point_slot < 0 || point_slot >= 4) return 1.0;
+    if (point_slot < 0 || point_slot >= POINT_SHADOW_VEC4S / 24) return 1.0;
 
-    // Face selection uses the true position; the depth sample uses a normal-offset position
-    // (avoids the self-shadow acne rings of a close point light).
-    vec3 to_frag = worldPos - light_pos;
+    // The depth is read at a normal-offset position (avoids the self-shadow acne rings of a close point
+    // light), and the face is chosen from that same position: chosen from the true one, an offset point
+    // near a face's edge fell outside that face and came out lit — a thin lit line along the cube map's
+    // seams across a shadow (2026-11-14).
+    vec3 p = worldPos + nrm * PUNCTUAL_NORMAL_OFFSET;
+    vec3 to_frag = p - light_pos;
     vec3 a = abs(to_frag);
     int face;
     if (a.x >= a.y && a.x >= a.z)      face = to_frag.x > 0.0 ? 0 : 1;
@@ -196,7 +213,7 @@ float sample_point_shadow(int point_slot, vec3 light_pos, vec3 worldPos, vec3 nr
         point_shadow_vp[li + 0], point_shadow_vp[li + 1],
         point_shadow_vp[li + 2], point_shadow_vp[li + 3]);
 
-    vec4 clip = face_vp * vec4(worldPos + nrm * PUNCTUAL_NORMAL_OFFSET, 1.0);
+    vec4 clip = face_vp * vec4(p, 1.0);
     vec3 ndc  = clip.xyz / max(clip.w, 1e-5);
 #if !SOKOL_GLSL
     ndc.y = -ndc.y;
@@ -216,8 +233,7 @@ float sample_point_shadow(int point_slot, vec3 light_pos, vec3 worldPos, vec3 nr
     for (int y = -1; y <= 1; y++)
     for (int x = -1; x <= 1; x++) {
         vec2 suv = uv + vec2(float(x), float(y)) * texel;
-        vis2 += texture(sampler2DArrayShadow(cube_shadow_array, cube_shadow_array_smp),
-                        vec4(suv, slice, receiver - bias));
+        vis2 += SHADOW_CMP(cube_shadow_array, cube_shadow_array_smp, vec4(suv, slice, receiver - bias));
     }
     return vis2 / 9.0;
 }

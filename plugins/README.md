@@ -7,13 +7,17 @@ Optional, self-contained add-ons that extend Sokol.NET applications.
 | Plugin | Platforms | Description |
 |--------|-----------|-------------|
 | [Share](Share/README.md) | Android, iOS, macOS, Windows, Linux | Share score + generated image via native share sheet |
-| [Ads](Ads/README.md) | Android, iOS | AdMob interstitials + UMP consent (Google Mobile Ads SDK 23 / xcframework 13) |
+| [Ads](Ads/README.md) | Android, iOS | AdMob interstitials + rewarded ads + UMP consent and privacy options (Google Mobile Ads SDK 25 / xcframework 13) |
 | [Speech](Speech/README.md) | Android, iOS, macOS, Windows, Linux, Web | Platform text-to-speech (`Speech.Say(text, lang)`), offline-voice detection, runtime-only so no voice licence attaches |
-| [Billing](Billing/README.md) | Android, iOS | One-time in-app purchases (Play Billing 7 / StoreKit 2), with the store's signed proof handed to the app for its own verification |
+| [Billing](Billing/README.md) | Android, iOS | One-time and consumable in-app purchases (Play Billing 9 / StoreKit 2), with the store's signed proof handed to the app for its own verification |
 | [Links](Links/README.md) | Android, iOS, macOS, Windows, Linux, Web | Open a link with the system handler (`Links.Open(url)`): web URLs in the default browser, `mailto:` in the mail app |
 | [IncomingLinks](IncomingLinks/README.md) | Android | Receive the link that opened the app (`IncomingLinks.TakePending()`): Android App Links and custom URL schemes, cold start and while running |
 | [AppUpdate](AppUpdate/README.md) | Android | Google Play In-App Updates, FLEXIBLE flow (`AppUpdate.Check()` / `StartFlexible()` / `Complete()`), with Play's `FakeAppUpdateManager` for testing |
 | [Notifications](Notifications/README.md) | Android, iOS | Local scheduled notifications (`Notifications.Schedule(id, at, …)`): WorkManager / `UNUserNotificationCenter`, no push or server; permission asked when the app chooses |
+| [FilePicker](FilePicker/README.md) | Android, iOS, macOS, Windows, Linux | The system's file pickers (`FilePicker.Open` / `Save`): open or save anywhere the picker reaches (device, iCloud Drive, Google Drive, Dropbox, ...), read and write by handle, bookmarks for recent files |
+| [Integrity](Integrity/README.md) | Android, iOS | App attestation for a game's server: Play Integrity Standard API tokens (`Integrity.Token(requestHash)`) and Apple App Attest keys + assertions; no-op stub elsewhere |
+| [Review](Review/README.md) | Android, iOS | The store's own rating prompt (`Review.Request()`): Play In-App Review / StoreKit `AppStore.requestReview` (iOS 16+), with Play's `FakeReviewManager` for testing; no-op stub elsewhere |
+| [Net](Net/README.md) | Android, iOS, macOS | WebSocket client (`ws://` / `wss://`) and WebRTC data channels, built on libdatachannel + Mbed TLS with Mozilla's CA roots bundled |
 
 `Ads` and `Billing` have no desktop or web backend. Rather than requiring `#if` at every call site,
 their managed layer stubs each call and completes it through the normal event path (queries fail,

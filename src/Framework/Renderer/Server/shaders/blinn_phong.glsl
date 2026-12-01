@@ -57,7 +57,8 @@ out vec4 fs_custom;
 out vec4 fs_shadow_pos;
 
 void main() {
-    mat4 model = mat4(in_model_0, in_model_1, in_model_2, in_model_3);
+    // the rows' w (0 in an affine model) carry a lightmapped instance's lightmap place (PBR reads it): cleared here
+    mat4 model = mat4(vec4(in_model_0.xyz, 0.0), vec4(in_model_1.xyz, 0.0), vec4(in_model_2.xyz, 0.0), in_model_3);
 
     vec4 wpos    = model * vec4(in_pos, 1.0);
     gl_Position  = view_proj * wpos;
@@ -83,14 +84,28 @@ void main() {
 
 // Layout: material params + packed light array.
 // GpuLight = 4 vec4s (64 B) → MAX_LIGHTS(32) * 4 = 128 vec4s.
+// LOW_TIER: the variant for a GPU that refuses the full block — e.g. the PowerVR GE8320 (Redmi 6A), whose
+// 1024 fragment uniform components cannot hold the 257 vec4 below. 16 lights, 4 spot-shadow matrices
+// (atlas slices 4-7) and 1 point-shadow light; the engine packs its full block into this one
+// (LowTierUniforms.cs, whose numbers must match these). Made only when the full shader fails to compile.
+#ifdef LOW_TIER
+#define LIGHT_VEC4S        64   // 16 lights x 4 vec4s
+#define SPOT_SHADOW_VEC4S  16   // 4 spot matrices x 4 rows
+#define POINT_SHADOW_VEC4S 24   // 1 point light x 6 faces x 4 rows
+#else
+#define LIGHT_VEC4S        128
+#define SPOT_SHADOW_VEC4S  32
+#define POINT_SHADOW_VEC4S 96
+#endif
 layout(binding=1) uniform blinn_phong_fs_params {
     vec4 material_kd_alpha;   // xyz = Kd (diffuse colour), w = opacity
     vec4 material_ks_shin;    // xyz = Ks (specular colour), w = Ns (shininess)
     vec4 ambient_num;         // xyz = ambient colour, w = float(numLights)
     vec4 cam_pos_pad;         // xyz = camera world position (for spec), w = pad
-    vec4 lights_data[128];    // 32 lights × 4 vec4s
-    vec4 spot_shadow_vp[32];  // 8 spot matrices × 4 rows (slices 4..11)
-    vec4 point_shadow_vp[96]; // 4 point lights × 6 faces × 4 rows
+    vec4 lights_data[LIGHT_VEC4S];          // 32 lights × 4 vec4s
+    vec4 spot_shadow_vp[SPOT_SHADOW_VEC4S];   // 8 spot matrices × 4 rows (slices 4..11)
+    vec4 point_shadow_vp[POINT_SHADOW_VEC4S]; // 4 point lights × 6 faces × 4 rows
+    vec4 ambient_sky[9];      // Environment sky ambient, per channel 3 vec4 (AmbientSH.Pack); zero unless source = Sky
 };
 
 // Textures + separate samplers (sokol-shdc's cross-compilation model).
@@ -107,6 +122,16 @@ layout(binding=2) uniform sampler normal_smp;
 layout(binding=3) uniform sampler opacity_smp;
 layout(binding=4) uniform samplerShadow shadow_atlas_smp;
 layout(binding=5) uniform samplerShadow cube_shadow_array_smp;
+
+// A shadow map's depth compare. D3D11: at level 0 (SampleCmpLevelZero, no gradients). The default compare is SampleCmp,
+// which needs gradients, so fxc (d3dcompiler_47) must unroll the light loop around it, whose size is a uniform - it
+// failed ("unable to unroll loop"). The shadow maps have one mip, so both read the same; the other backends keep texture().
+#if SOKOL_HLSL
+#extension GL_EXT_texture_shadow_lod : require
+#define SHADOW_CMP(tex, smp, c) textureLod(sampler2DArrayShadow(tex, smp), (c), 0.0)
+#else
+#define SHADOW_CMP(tex, smp, c) texture(sampler2DArrayShadow(tex, smp), (c))
+#endif
 
 in vec3 fs_world_pos;
 in vec3 fs_world_normal;
@@ -152,7 +177,7 @@ float sample_dir_shadow(float atlas_slice, float bias)
         for (int y = -2; y <= 2; y++)
             for (int x = -2; x <= 2; x++) {
                 vec2 suv = uv + vec2(float(x), float(y)) * texel * 1.5;
-                vis += texture(sampler2DArrayShadow(shadow_atlas, shadow_atlas_smp),
+                vis += SHADOW_CMP(shadow_atlas, shadow_atlas_smp,
                                vec4(suv, atlas_slice, receiver_depth - bias));
             }
         return vis / 25.0;
@@ -161,12 +186,12 @@ float sample_dir_shadow(float atlas_slice, float bias)
         for (int y = -1; y <= 1; y++)
             for (int x = -1; x <= 1; x++) {
                 vec2 suv = uv + vec2(float(x), float(y)) * texel;
-                vis += texture(sampler2DArrayShadow(shadow_atlas, shadow_atlas_smp),
+                vis += SHADOW_CMP(shadow_atlas, shadow_atlas_smp,
                                vec4(suv, atlas_slice, receiver_depth - bias));
             }
         return vis / 9.0;
     } else {
-        return texture(sampler2DArrayShadow(shadow_atlas, shadow_atlas_smp),
+        return SHADOW_CMP(shadow_atlas, shadow_atlas_smp,
                        vec4(uv, atlas_slice, receiver_depth - bias));
     }
 }
@@ -174,7 +199,7 @@ float sample_dir_shadow(float atlas_slice, float bias)
 float sample_spot_shadow(float atlas_slice, float bias)
 {
     int local = int(atlas_slice) - 4;
-    if (local < 0 || local >= 8) return 1.0;
+    if (local < 0 || local >= SPOT_SHADOW_VEC4S / 4) return 1.0;
 
     int b = local * 4;
     mat4 spot_vp = mat4(
@@ -212,7 +237,7 @@ float sample_spot_shadow(float atlas_slice, float bias)
         for (int y = -2; y <= 2; y++)
             for (int x = -2; x <= 2; x++) {
                 vec2 suv = uv + vec2(float(x), float(y)) * texel * 4.0;
-                vis += texture(sampler2DArrayShadow(shadow_atlas, shadow_atlas_smp),
+                vis += SHADOW_CMP(shadow_atlas, shadow_atlas_smp,
                                vec4(suv, atlas_slice, receiver_depth - bias));
             }
         return vis / 25.0;
@@ -221,19 +246,19 @@ float sample_spot_shadow(float atlas_slice, float bias)
         for (int y = -1; y <= 1; y++)
             for (int x = -1; x <= 1; x++) {
                 vec2 suv = uv + vec2(float(x), float(y)) * texel * 2.5;
-                vis += texture(sampler2DArrayShadow(shadow_atlas, shadow_atlas_smp),
+                vis += SHADOW_CMP(shadow_atlas, shadow_atlas_smp,
                                vec4(suv, atlas_slice, receiver_depth - bias));
             }
         return vis / 9.0;
     } else {
-        return texture(sampler2DArrayShadow(shadow_atlas, shadow_atlas_smp),
+        return SHADOW_CMP(shadow_atlas, shadow_atlas_smp,
                        vec4(uv, atlas_slice, receiver_depth - bias));
     }
 }
 
 float sample_point_shadow(int point_slot, vec3 light_pos, float bias, vec3 receiver_pos)
 {
-    if (point_slot < 0 || point_slot >= 4) return 1.0;
+    if (point_slot < 0 || point_slot >= POINT_SHADOW_VEC4S / 24) return 1.0;
 
     vec3 to_frag = receiver_pos - light_pos;
     vec3 at = abs(to_frag);
@@ -280,7 +305,7 @@ float sample_point_shadow(int point_slot, vec3 light_pos, float bias, vec3 recei
         for (int y = -2; y <= 2; y++)
             for (int x = -2; x <= 2; x++) {
                 vec2 suv = uv + vec2(float(x), float(y)) * texel * 1.5;
-                vis += texture(sampler2DArrayShadow(cube_shadow_array, cube_shadow_array_smp),
+                vis += SHADOW_CMP(cube_shadow_array, cube_shadow_array_smp,
                                vec4(suv, slice, receiver_depth - bias));
             }
         return vis / 25.0;
@@ -289,14 +314,23 @@ float sample_point_shadow(int point_slot, vec3 light_pos, float bias, vec3 recei
         for (int y = -1; y <= 1; y++)
             for (int x = -1; x <= 1; x++) {
                 vec2 suv = uv + vec2(float(x), float(y)) * texel;
-                vis += texture(sampler2DArrayShadow(cube_shadow_array, cube_shadow_array_smp),
+                vis += SHADOW_CMP(cube_shadow_array, cube_shadow_array_smp,
                                vec4(suv, slice, receiver_depth - bias));
             }
         return vis / 9.0;
     } else {
-        return texture(sampler2DArrayShadow(cube_shadow_array, cube_shadow_array_smp),
+        return SHADOW_CMP(cube_shadow_array, cube_shadow_array_smp,
                        vec4(uv, slice, receiver_depth - bias));
     }
+}
+
+// Sky ambient (irradiance / π) for unit normal n: per channel c + v·n + nᵀQn, see AmbientSH.cs.
+float sky_ambient_channel(int i, vec3 n) {
+    vec4 a = ambient_sky[i];
+    vec4 b = ambient_sky[i + 1];
+    vec4 c = ambient_sky[i + 2];
+    return a.x + dot(a.yzw, n) + dot(b.xyz, n * n)
+         + 2.0 * (b.w * n.x * n.y + c.x * n.x * n.z + c.y * n.y * n.z);
 }
 
 void main() {
@@ -318,9 +352,10 @@ void main() {
     vec3 V = normalize(cam_pos_pad.xyz - fs_world_pos);
 
     // --- lighting accumulation ---
-    vec3 ambient = ambient_num.xyz * Kd;
+    vec3 sky     = max(vec3(sky_ambient_channel(0, N), sky_ambient_channel(3, N), sky_ambient_channel(6, N)), vec3(0.0));
+    vec3 ambient = (ambient_num.xyz + sky) * Kd;
     vec3 accum   = ambient;
-    int  count   = min(int(ambient_num.w), 32);
+    int  count   = min(int(ambient_num.w), LIGHT_VEC4S / 4);
 
     for (int i = 0; i < count; i++) {
         vec4 d0 = lights_data[i * 4 + 0];  // xyz=pos,      w=type

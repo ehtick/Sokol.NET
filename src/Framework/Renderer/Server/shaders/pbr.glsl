@@ -84,8 +84,10 @@ out vec4 v_ShadowPos[CSM_CASCADES];
 
 void main()
 {
-    // Build model matrix from per-instance attributes.
-    mat4 model = mat4(in_model_0, in_model_1, in_model_2, in_model_3);
+    // Build model matrix from per-instance attributes. Its rows' w (0 in an affine model) carry a lightmapped instance's
+    // place on its lightmap page (scale, offset): read, then cleared.
+    vec3 lm_st = vec3(in_model_0.w, in_model_1.w, in_model_2.w);
+    mat4 model = mat4(vec4(in_model_0.xyz, 0.0), vec4(in_model_1.xyz, 0.0), vec4(in_model_2.xyz, 0.0), in_model_3);
 
     // ── Morph targets ──────────────────────────────────────────────────────
     vec3 morphedPosition = position;
@@ -126,6 +128,7 @@ void main()
 
     v_TexCoord0 = texcoord_0;
     v_TexCoord1 = texcoord_1;  // 2nd UV set (e.g. AO); the vertex carries (0,0) if the mesh has none
+    if (lm_st.x > 0.0) v_TexCoord1 = texcoord_1 * lm_st.x + lm_st.yz;   // a lightmapped instance: its place on its page
     v_Color     = vec4(1.0);   // no vertex color in base layout
     v_Custom    = in_custom;
 
@@ -133,20 +136,20 @@ void main()
     // Normal-offset bias: push the shadow-space position a few texels along the surface normal
     // so the receiver doesn't self-shadow. This carries most of the anti-acne bias spatially, so
     // the depth bias (fs_lighting.glsl) can stay small — which avoids the peter-panning where a
-    // close occluder's shadow drops off the receiver. Constant world offset; tune if acne or
-    // peter-panning reappears (too small → acne, too large → light leak near contacts).
+    // close occluder's shadow drops off the receiver. In texels of the map (RenderingServer.ShadowNormalOffsetTexels):
+    // too small → acne, too large → light leak near contacts (a lit ring under a ball).
 #if CSM_CASCADES > 0
-    const float CSM_NORMAL_OFFSET = 0.04;
-    vec4 shadowWorldPos = vec4(v_Position + normalW * CSM_NORMAL_OFFSET, 1.0);
+    // Each cascade's own offset (its texels): one position per cascade.
+    vec4 shadowWorldPos = vec4(v_Position + normalW * csm_normal_offsets.x, 1.0);
 #endif
 #if defined(CSM4)
     v_ShadowPos[0] = csm_vp[0] * shadowWorldPos;
-    v_ShadowPos[1] = csm_vp[1] * shadowWorldPos;
-    v_ShadowPos[2] = csm_vp[2] * shadowWorldPos;
-    v_ShadowPos[3] = csm_vp[3] * shadowWorldPos;
+    v_ShadowPos[1] = csm_vp[1] * vec4(v_Position + normalW * csm_normal_offsets.y, 1.0);
+    v_ShadowPos[2] = csm_vp[2] * vec4(v_Position + normalW * csm_normal_offsets.z, 1.0);
+    v_ShadowPos[3] = csm_vp[3] * vec4(v_Position + normalW * csm_normal_offsets.w, 1.0);
 #elif defined(CSM2)
     v_ShadowPos[0] = csm_vp[0] * shadowWorldPos;
-    v_ShadowPos[1] = csm_vp[1] * shadowWorldPos;
+    v_ShadowPos[1] = csm_vp[1] * vec4(v_Position + normalW * csm_normal_offsets.y, 1.0);
 #elif defined(CSM1)
     v_ShadowPos[0] = csm_vp[0] * shadowWorldPos;
 #endif
@@ -253,6 +256,7 @@ vec2 applyTextureTransform(vec2 uv, vec2 offset, float rotation, vec2 scale) {
 // NOTE: No @include tonemapping.glsl — Framework routes PBR HDR output to a
 // separate TonemapPass.  This shader always writes linear HDR color.
 @include fs_lighting.glsl
+@include tone_curves.glsl
 
 // ── Aliases (pbr_material_params → names expected by helper functions below) ──
 #define base_color_factor              base_color_factor
@@ -308,7 +312,11 @@ vec2 applyTextureTransform(vec2 uv, vec2 offset, float rotation, vec2 scale) {
 #define shadow_ambient_weight          shadow_ambient_weight
 
 // Convenience aliases for the light block.
+#ifdef LOW_TIER
+#define num_lights  min(int(ambient_num.w + 0.5), LIGHT_VEC4S / 4)
+#else
 #define num_lights  int(ambient_num.w + 0.5)
+#endif
 
 // ── Normal mapping ────────────────────────────────────────────────────────────
 vec3 getNormal() {
@@ -436,20 +444,110 @@ vec3 getTransmissionIBL(vec3 n, vec3 v_dir_in, vec3 baseColor) {
 #endif  // TRANSMISSION
 
 // ─── Main ─────────────────────────────────────────────────────────────────────
+// ── The surface (G8.10, the shader graph): what the material gives the lighting ─────────────────────────────
+// Filled from the material's factors and maps; a shader graph's generated graphSurface() may change any of it: the
+// graph compiler writes a copy of this file (its @includes expanded) with the two GRAPH_SURFACE_ comments replaced.
+struct Surface {
+    vec4  baseColor;   // rgb + alpha
+    float metallic;
+    float roughness;   // perceptual
+    vec3  normal;      // world space
+    float occlusion;
+    vec3  emissive;
+};
+
+// GRAPH_SURFACE_FUNCTION  (a shader graph's compiler puts its graphSurface(inout Surface) here; a comment otherwise)
+
 void main()
 {
-    vec4  baseColor          = getBaseColor();
-    vec2  mr                 = getMetallicRoughness();
-    float metallic           = clamp(mr.x, 0.0, 1.0);
-    float perceptualRoughness= clamp(mr.y, 0.0, 1.0);
+    Surface surf;
+    surf.baseColor = getBaseColor();
+    surf.baseColor.rgb *= v_Custom.rgb;   // the instance's tint: a mesh particle's colour (G8.8 Q6); white for every other mesh
+    vec2 mr0 = getMetallicRoughness();
+    surf.metallic  = mr0.x;
+    surf.roughness = mr0.y;
+    surf.normal    = getNormal();
+    surf.occlusion = getOcclusion();
+    surf.emissive  = getEmissive();
+    // GRAPH_SURFACE_CALL  (a shader graph's compiler puts graphSurface(surf); here)
+
+    vec4  baseColor          = surf.baseColor;
+    float metallic           = clamp(surf.metallic, 0.0, 1.0);
+    float perceptualRoughness= clamp(surf.roughness, 0.0, 1.0);
     float alphaRoughness     = perceptualRoughness * perceptualRoughness;
 
     // Alpha-test / mask
     if (alphamode == 1 && baseColor.a < alpha_cutoff) discard;
 
-    vec3  n   = getNormal();
+    vec3  n   = surf.normal;
     vec3  v   = normalize(u_Camera - v_Position);
     float NdotV = clampedDot(n, v);
+
+    // ── A weak phone's shading (QualityLevel.SimpleShading: use_ibl 2 with the sky's diffuse light, 3 without) ──
+    // Only what the picture needs: the baked light (or the sky's diffuse), each light's diffuse with the sun's shadow, the
+    // occlusion, the glow, the haze. No GGX highlight, no reflection, no clearcoat, no spot / point shadow map - a Galaxy
+    // Tab A8 (Mali-G52) spent its frame on every surface's full PBR. (An unlit shader graph is lit here.) Not in Forward+:
+    // its lights are the cluster texture's (the renderer sends 2 / 3 only to forward views).
+#ifndef CLUSTERED
+    if (use_ibl >= 2) {
+        vec3 s_dc = baseColor.rgb * (1.0 - 0.5 * metallic);   // a metal keeps half its colour as diffuse (nothing reflects)
+        vec3 s_amb = use_ibl == 2 ? getDiffuseLight(n) : vec3(ambient_strength);
+#ifdef LIGHTMAPS
+        float s_lm = lightmap_mode > 3.5 ? lightmap_mode - 4.0 : lightmap_mode;
+        if (s_lm > 0.5) {
+            vec4 s_l = texture(sampler2D(u_LightmapTexture, u_GGXLUTSampler_Raw), v_TexCoord1);
+            s_amb = s_l.rgb * (s_l.a * 8.0);
+            if (s_lm > 1.5) {
+                vec4 s_d = texture(sampler2D(u_LightmapDirTexture, u_GGXLUTSampler_Raw), v_TexCoord1);
+                s_amb *= (dot(n, s_d.xyz - 0.5) + 0.5) / max(1e-4, s_d.w);
+            }
+        }
+#endif
+        vec3 s_color = s_amb * s_dc;
+        if (use_punctual_lights > 0) {
+#if defined(LIGHTMAPS) && CSM_CASCADES == 0
+            float s_mask = lightmap_mode > 3.5 ? texture(sampler2D(u_ShadowmaskTexture, u_GGXLUTSampler_Raw), v_TexCoord1).r : 1.0;
+#endif
+            int s_n = num_lights;                               // the object's own lights (Per-object lights)
+            for (int i = 0; i < s_n; i++) {
+                vec4  s_li = getLightDirectionAndAttenuation(i, v_Position);
+                float s_nl = clampedDot(n, s_li.xyz);
+                if (s_nl <= 0.0 || s_li.w <= 0.0) continue;
+                float s_sh = 1.0;
+                if (int(LIGHT_DATA(i, 0).w + 0.5) == LIGHT_TYPE_DIRECTIONAL) {
+#if CSM_CASCADES > 0
+                    s_sh = sampleCsmShadow(v_Position, -(u_ViewMatrix * vec4(v_Position, 1.0)).z, s_nl);
+#endif
+#if defined(LIGHTMAPS) && CSM_CASCADES == 0
+                    if (LIGHT_DATA(i, 3).w > 0.5) s_sh = min(s_sh, s_mask);
+#endif
+                }
+                vec4 s_ci = LIGHT_DATA(i, 2);
+                s_color += s_nl * s_li.w * s_sh * s_ci.w * s_ci.xyz * s_dc;   // the diffuse BRDF's 1/pi and the light's pi cancel
+            }
+        }
+        s_color *= 1.0 + occlusion_strength * (surf.occlusion - 1.0);
+        s_color += surf.emissive;
+        if (u_FogDensity > 0.0) {                               // the haze, as below
+            float s_fd = length(v_Position - u_Camera) * u_FogDensity;
+            vec3 s_fc = vec3(float((u_FogColor >> 10) & 31), float((u_FogColor >> 5) & 31), float(u_FogColor & 31)) / 31.0;
+            s_color = mix(s_color, pow(s_fc, vec3(2.2)), 1.0 - exp(-s_fd * s_fd));
+        }
+        if (linear_output == 0) {                               // the output, as below
+            s_color *= tonemap_exposure;
+            int s_tm = int(tonemap_type + 0.5);
+            if (s_tm == 2)      s_color = toneMapACES_Hill(s_color);
+            else if (s_tm == 3) s_color = toneMapKhrPbrNeutral(s_color);
+            s_color = pow(clamp(s_color, 0.0, 1.0), vec3(1.0 / 2.2));
+        }
+#ifdef TRANSMISSION
+        frag_color = vec4(s_color, 1.0);
+#else
+        frag_color = vec4(s_color, baseColor.a);
+#endif
+        return;
+    }
+#endif
 
     float transmission = 0.0;
     vec3  f0 = vec3(0.04);
@@ -475,6 +573,21 @@ void main()
         f_specular_ibl     = specLight * iblFresnel;
     }
 
+#ifdef LIGHTMAPS
+    // A baked lightmap (M8a): the diffuse light from it - the sky's and the bounces', and Baked lights' - in place of
+    // the sky's diffuse light; the reflection stays the sky's.
+    float lm_kind = lightmap_mode > 3.5 ? lightmap_mode - 4.0 : lightmap_mode;   // + 4: the shadowmask (below)
+    if (lm_kind > 0.5) {
+        vec4 lm = texture(sampler2D(u_LightmapTexture, u_GGXLUTSampler_Raw), v_TexCoord1);
+        vec3 baked = lm.rgb * (lm.a * 8.0);
+        if (lm_kind > 1.5) {
+            vec4 ld = texture(sampler2D(u_LightmapDirTexture, u_GGXLUTSampler_Raw), v_TexCoord1);
+            baked *= (dot(n, ld.xyz - 0.5) + 0.5) / max(1e-4, ld.w);
+        }
+        f_diffuse_ibl = baked * diffuseColor;
+    }
+#endif
+
 #ifdef TRANSMISSION
     transmission = transmission_factor;
     if (has_transmission_tex > 0.5) {
@@ -491,21 +604,25 @@ void main()
 
     vec3 color = vec3(0.0);
     float g_minShadow = 1.0;   // diagnostics: min shadow factor across all punctual lights
+#if defined(LIGHTMAPS) && CSM_CASCADES == 0
+    // the shadowmask, read once (a fetch inside the light loop ran for every light on a phone's GPU, used or not)
+    float g_shadowmask = 1.0;
+    if (lightmap_mode > 3.5) g_shadowmask = texture(sampler2D(u_ShadowmaskTexture, u_GGXLUTSampler_Raw), v_TexCoord1).r;
+#endif
 
 #ifdef TRANSMISSION
     g_surfaceColorBeforeMix = f_diffuse_ibl + f_specular_ibl;
 #endif
 
-    if (use_ibl > 0) {
-        if (metallic < 0.3) {
-#ifdef TRANSMISSION
-            color = f_diffuse_ibl + f_specular_ibl;
+#ifdef LIGHTMAPS
+    bool lightmapped = lightmap_mode > 0.5;
 #else
-            color = mix(diffuseColor, baseColor.rgb, metallic) * ambient_strength + f_specular_ibl;
+    bool lightmapped = false;
 #endif
-        } else {
-            color = f_diffuse_ibl + f_specular_ibl;
-        }
+    if (use_ibl > 0 || lightmapped) {
+        // The sky's light and reflection: the ambient light comes from the sky (or a lightmap: M8a). (A dielectric had a flat
+        // ambient_strength instead, the same on every face, whatever the sky.)
+        color = f_diffuse_ibl + f_specular_ibl;
     } else {
 #ifdef TRANSMISSION
         color = f_diffuse_ibl;
@@ -525,9 +642,36 @@ void main()
 
     // ── Punctual lights ──────────────────────────────────────────────────────
     if (use_punctual_lights > 0) {
+#ifdef CLUSTERED
+        // Forward+: only the lights of this pixel's cluster — the set bits of its mask, lowest first (no findLSB in
+        // GLSL ES 3.0: the lowest bit by x & -x, its index by log2 of an exact power of two).
+        vec4  cclip  = cluster_view_proj * vec4(v_Position, 1.0);
+        float cw     = max(cclip.w, 1e-6);
+        int   ctx    = clamp(int(floor((cclip.x / cw * 0.5 + 0.5) * 16.0)), 0, 15);
+        int   cty    = clamp(int(floor((cclip.y / cw * 0.5 + 0.5) * 9.0)), 0, 8);
+        int   ctz    = clamp(int(floor(log(cw / cluster_params.x) * cluster_params.y)), 0, 23);
+        int   cwords = int(cluster_params.w + 0.5);
+        int   cbase  = int(cluster_params.z + 0.5) + ((ctz * 9 + cty) * 16 + ctx) * ((cwords + 3) / 4);
+        int   cword  = 0;
+        uint  cbits  = 0u;
+        vec4  ctexel = vec4(0.0);
+        for (int it = 0; it < 256; it++) {
+            while (cbits == 0u && cword < cwords) {
+                int c4 = cword - (cword / 4) * 4;
+                if (c4 == 0) ctexel = cluster_texel(cbase + cword / 4);
+                cbits = uint(c4 == 0 ? ctexel.x : c4 == 1 ? ctexel.y : c4 == 2 ? ctexel.z : ctexel.w);
+                cword++;
+            }
+            if (cbits == 0u) break;
+            uint clow = cbits & (~cbits + 1u);
+            cbits ^= clow;
+            int i = (cword - 1) * 16 + int(log2(float(clow)) + 0.5);
+#else
         for (int i = 0; i < num_lights; i++) {
-            vec3  lightColor    = lights_data[i*4+2].xyz;
-            float lightIntensity= lights_data[i*4+2].w;
+#endif
+            vec4  lightCI       = LIGHT_DATA(i, 2);
+            vec3  lightColor    = lightCI.xyz;
+            float lightIntensity= lightCI.w;
 
             vec4  lightInfo = getLightDirectionAndAttenuation(i, v_Position);
             vec3  l         = lightInfo.xyz;
@@ -538,26 +682,40 @@ void main()
 
             // ── Shadow factor: directional via CSM, spot via the atlas cone slice ──
             float shadow = 1.0;
-            int ltype_i = int(lights_data[i*4+0].w + 0.5);
+            vec4  lightPT = LIGHT_DATA(i, 0);
+            int ltype_i = int(lightPT.w + 0.5);
 #if CSM_CASCADES > 0
             if (ltype_i == LIGHT_TYPE_DIRECTIONAL) {
                 // view_depth = -(u_ViewMatrix * vec4(v_Position,1)).z
                 float vd = -(u_ViewMatrix * vec4(v_Position, 1.0)).z;
                 shadow = sampleCsmShadow(v_Position, vd, clampedDot(n, l));
+                // A surface turned away from the sun is in its own shadow. The map cannot say so
+                // (the receiver lies on its caster: the lookup is noise there), and with
+                // shadow_ambient_weight that noise showed in the ambient as jagged dark patches.
+                g_minShadow = min(g_minShadow, smoothstep(0.0, 0.15, dot(n, l)));
             }
+#endif
+#if defined(LIGHTMAPS) && CSM_CASCADES == 0
+            // the shadowmask: the sun's shadow of the static casters from the bake (its real-time map, when there is one,
+            // holds the moving ones; without moving casters the view draws without it). The sun: the light marked (w).
+            if (ltype_i == LIGHT_TYPE_DIRECTIONAL && LIGHT_DATA(i, 3).w > 0.5) shadow = min(shadow, g_shadowmask);
 #endif
 #if !defined(TRANSMISSION)
             if (ltype_i == LIGHT_TYPE_SPOT) {
                 // lights_data[i*4+3].z = spot shadow atlas slice (4-11), or 0 = no shadow.
-                shadow = sample_spot_shadow(lights_data[i*4+3].z, v_Position, n);
+                shadow = sample_spot_shadow(LIGHT_DATA(i, 3).z, v_Position, n);
             }
             else if (ltype_i == LIGHT_TYPE_POINT) {
-                // lights_data[i*4+3].z = point shadow slot (0-3); pos = lights_data[i*4+0].xyz.
-                shadow = sample_point_shadow(int(lights_data[i*4+3].z + 0.5),
-                                             lights_data[i*4+0].xyz, v_Position, n);
+                // lights_data[i*4+3].z = point shadow slot (0-3), or -1 = no shadow; pos = lights_data[i*4+0].xyz.
+                // floor, not int(): int(-1 + 0.5) is 0 (truncation) — a light without shadows read slot 0's map, whose
+                // matrix is then the identity: a shadowed box at the world's origin.
+                shadow = sample_point_shadow(int(floor(LIGHT_DATA(i, 3).z + 0.5)),
+                                             lightPT.xyz, v_Position, n);
             }
 #endif
-            g_minShadow = min(g_minShadow, shadow);
+            // A light's shadow shows only where the light reaches (att > 0): a cube face's corners and a spot's square
+            // map reach past its range and cone, and there its shadow would darken the ambient where it gives no light.
+            if (att > 0.0) g_minShadow = min(g_minShadow, shadow);
 
             // ── Base material ─────────────────────────────────────────────
             float NdotL = clampedDot(n, l);
@@ -568,7 +726,8 @@ void main()
                 float D   = D_GGX(NdotH, alphaRoughness);
                 vec3 f_spec = F * Vis * D;
                 vec3 f_diff = (vec3(1.0) - F) * (diffuseColor / M_PI);
-                color += NdotL * att * shadow * lightIntensity * lightColor * (f_diff + f_spec);
+                // × π: a light's intensity in the common engines' units — 1 lights a white face square on fully.
+                color += NdotL * att * shadow * lightIntensity * M_PI * lightColor * (f_diff + f_spec);
             }
 
             // ── Clearcoat ─────────────────────────────────────────────────
@@ -580,7 +739,7 @@ void main()
                     vec3  F_cc  = F_Schlick(clearcoatF0, clearcoatF90, VdotH);
                     float Vis_cc= V_GGX(NdotL_cc, NdotV_cc, clearcoatAlphaRoughness);
                     float D_cc  = D_GGX(NdotH_cc, clearcoatAlphaRoughness);
-                    clearcoat_punctual += NdotL_cc * att * shadow * lightIntensity * lightColor
+                    clearcoat_punctual += NdotL_cc * att * shadow * lightIntensity * M_PI * lightColor
                                         * (F_cc * Vis_cc * D_cc);
                 }
             }
@@ -604,11 +763,11 @@ void main()
     }
 
     // ── Occlusion ─────────────────────────────────────────────────────────────
-    float ao = getOcclusion();
+    float ao = surf.occlusion;
     color    = color * (1.0 + occlusion_strength * (ao - 1.0));
 
     // ── Emissive ──────────────────────────────────────────────────────────────
-    color += getEmissive();
+    color += surf.emissive;
 
     // ── Final alpha ───────────────────────────────────────────────────────────
     float finalAlpha = baseColor.a;
@@ -622,6 +781,8 @@ void main()
     finalAlpha = 1.0;
 #endif
 
+    // GRAPH_UNLIT_COLOR  (an Unlit shader graph's compiler puts color = its colour; finalAlpha = its alpha; here)
+
     // ── Debug views ───────────────────────────────────────────────────────────
     if (debug_view_enabled > 0.5) {
         int mode = int(debug_view_mode + 0.5);
@@ -633,7 +794,7 @@ void main()
         else if (mode == DEBUG_TANGENT_W)       color = vec3((1.0 - v_Tangent.w) * 0.5);
         else if (mode == DEBUG_ALPHA)           color = vec3(baseColor.a);
         else if (mode == DEBUG_OCCLUSION)       color = vec3(ao);
-        else if (mode == DEBUG_EMISSIVE)        color = getEmissive();
+        else if (mode == DEBUG_EMISSIVE)        color = surf.emissive;
         else if (mode == DEBUG_METALLIC)        color = vec3(metallic);
         else if (mode == DEBUG_ROUGHNESS)       color = vec3(perceptualRoughness);
         else if (mode == DEBUG_BASE_COLOR)      color = baseColor.rgb;
@@ -654,15 +815,29 @@ void main()
 #endif
     }
 
+    // ── Haze (Phase H E7): far things fade into the sky's colour (exponential squared of the distance) ──
+    if (u_FogDensity > 0.0 && debug_view_enabled <= 0.5) {
+        float fogD = length(v_Position - u_Camera) * u_FogDensity;
+        float fogF = 1.0 - exp(-fogD * fogD);
+        vec3 fogC = vec3(float((u_FogColor >> 10) & 31), float((u_FogColor >> 5) & 31), float(u_FogColor & 31)) / 31.0;
+        color = mix(color, pow(fogC, vec3(2.2)), fogF);   // the colour is sRGB; the shading here is linear
+    }
+
     // ── In-shader tonemap + sRGB fallback ─────────────────────────────────────
     // When NOT writing to an HDR target (linear_output == 0), tonemap and sRGB-
     // encode here so the LDR (RGBA8) output displays correctly.  linear_output == 1
     // keeps the colour linear HDR for a downstream TonemapPass.  Debug views are
     // already display-ready, so they bypass this.
     if (linear_output == 0 && debug_view_enabled <= 0.5) {
-        // ACES Narkowicz filmic operator.
-        const float tmA = 2.51, tmB = 0.03, tmC = 2.43, tmD = 0.59, tmE = 0.14;
-        color = clamp((color * (tmA * color + tmB)) / (color * (tmC * color + tmD) + tmE), 0.0, 1.0);
+        // No tone curve (the common engines' default): clamped, then linear → sRGB. ACES (Narkowicz, without its 0.6
+        // exposure) lifted mid-grey 1.5× and washed every picture out (docs: ENVIRONMENT_DESIGN.md).
+        // G8.3: on a GPU without float targets the scene's tone curve and exposure come here (1 and 0: the picture of
+        // before, unchanged).
+        color *= tonemap_exposure;
+        int tmt = int(tonemap_type + 0.5);
+        if (tmt == 2)      color = toneMapACES_Hill(color);
+        else if (tmt == 3) color = toneMapKhrPbrNeutral(color);
+        color = clamp(color, 0.0, 1.0);
         color = pow(color, vec3(1.0 / 2.2)); // linear → sRGB
     }
 

@@ -74,6 +74,12 @@ namespace GameEditor.Framework.Physics
             public required JPH.CapsuleShape                           InnerCapsuleShapeObj;
             public required JPH.CharacterVsCharacterCollisionSimple    Cvsc;
             public Vector3 DesiredVelocity;
+            // Phase H E2: the step up and the stick to the floor; the crouched shapes (null: it does not crouch); held by a
+            // scripted move.
+            public float StepUp, StickToFloor;
+            public JPH.RotatedTranslatedShape? CrouchRts, CrouchInnerRts;
+            public JPH.CapsuleShape? CrouchCapsule, CrouchInnerCapsule;
+            public bool Crouched, Held;
             private bool _disposed;
             public void Dispose()
             {
@@ -85,6 +91,8 @@ namespace GameEditor.Framework.Physics
                 CapsuleShapeObj.Dispose();
                 InnerRotTransShape.Dispose();
                 InnerCapsuleShapeObj.Dispose();
+                CrouchRts?.Dispose(); CrouchCapsule?.Dispose();
+                CrouchInnerRts?.Dispose(); CrouchInnerCapsule?.Dispose();
             }
         }
 
@@ -153,6 +161,8 @@ namespace GameEditor.Framework.Physics
             SetupContactListener();
         }
 
+        public Action<float>? BeforeStep { get; set; }
+
         public void Step(float deltaTime)
         {
             if (_physics == null) return;
@@ -166,6 +176,7 @@ namespace GameEditor.Framework.Physics
                 // Kinematic characters (Character): PostSimulation + velocity BEFORE physics step.
                 if (_kinCharStates.Count > 0)
                     StepKinematicCharacters(FixedDt);
+                BeforeStep?.Invoke(FixedDt);
                 _physics.Update(FixedDt, 1, _tempAlloc, _jobSystem);
                 _accumulator -= FixedDt;
             }
@@ -242,11 +253,15 @@ namespace GameEditor.Framework.Physics
             foreach (var se in shapes)
                 if (se.Shape == ColliderShape.Mesh) { anyMesh = true; break; }
 
-            if (shapes.Count == 1)
+            // One shape at the body's middle: itself. One moved off it (its Offset), or more: a compound, each in its place
+            // (a single shape's offset was dropped: a building's box, lifted by half its height, sat half under the ground).
+            bool offMiddle = shapes.Count == 1 && (shapes[0].Offset != Vector3.Zero
+                             || (shapes[0].OffsetRotation != default && !shapes[0].OffsetRotation.IsIdentity));   // default: not set
+            if (shapes.Count == 1 && !offMiddle)
             {
                 BuildShapeAndCall(shapes[0], desc.Scale, shapeSS => cs.SetShapeSettings(shapeSS));
             }
-            else if (shapes.Count > 1)
+            else if (shapes.Count >= 1)
             {
                 using var scs = new JPH.StaticCompoundShapeSettings();
                 JPH.CompoundShapeSettings compound = scs;
@@ -285,6 +300,13 @@ namespace GameEditor.Framework.Physics
                 default:
                     cs.mMotionType  = JPH.EMotionType.Dynamic;
                     cs.mObjectLayer = ObjLayerMoving;
+                    // A dynamic body weighs its Mass (its inertia from its shapes). Without this Jolt gave it its shapes'
+                    // volume at the default density — a 1 m box weighed 1,000 kg whatever the component said.
+                    if (desc.Mass > 0f)
+                    {
+                        cs.SetOverrideMassProperties(1);   // EOverrideMassProperties::CalculateInertia
+                        cs.SetMassOverride(desc.Mass);
+                    }
                     break;
             }
 
@@ -674,8 +696,27 @@ namespace GameEditor.Framework.Physics
             float fraction = result.mFraction;
             Vector3 hitPoint = origin + Vector3.Normalize(direction) * (maxDistance * fraction);
 
-            hit = new RaycastHit(new PhysicsBodyHandle(handleId), hitPoint, Vector3.Normalize(direction), maxDistance * fraction);
+            // The surface's normal where the ray met it (the face's: a vertex or an edge gives one of its faces').
+            Vector3 normal = -Vector3.Normalize(direction);
+            if (_bodyInterface != null)
+            {
+                using var shape = _bodyInterface.GetTransformedShape(result.mBodyID);
+                using var at = new JPH.Vec3(hitPoint.X, hitPoint.Y, hitPoint.Z);
+                using var n = shape.GetWorldSpaceSurfaceNormal(result.mSubShapeID2, at);
+                var found3 = new Vector3(n.GetX(), n.GetY(), n.GetZ());
+                if (found3.LengthSquared() > 1e-8f) normal = Vector3.Normalize(found3);
+            }
+
+            hit = new RaycastHit(new PhysicsBodyHandle(handleId), hitPoint, normal, maxDistance * fraction);
             return true;
+        }
+
+        public float CastSphere(Vector3 start, Vector3 delta, float radius, bool staticOnly)
+        {
+            if (_physics == null || radius <= 0f || delta.LengthSquared() < 1e-12f) return 1f;
+            using var s = new JPH.Vec3(start.X, start.Y, start.Z);
+            using var d = new JPH.Vec3(delta.X, delta.Y, delta.Z);
+            return _physics.CastSphere(s, d, radius, new JPH.BodyID(), staticOnly);   // a default BodyID is the invalid one: none skipped
         }
 
         public int OverlapSphere(Vector3 center, float radius, List<PhysicsBodyHandle> results, int maxResults = 64)
@@ -793,7 +834,7 @@ namespace GameEditor.Framework.Physics
                 cvsc.Add(character);
                 character.SetCharacterVsCharacterCollision(cvsc);
 
-                _charStates[h] = new CharState
+                var cs = new CharState
                 {
                     Character            = character,
                     RotTransShape        = rotTrans,
@@ -802,7 +843,20 @@ namespace GameEditor.Framework.Physics
                     InnerCapsuleShapeObj = innerCapsule,
                     Cvsc                 = cvsc,
                     DesiredVelocity      = Vector3.Zero,
+                    StepUp               = MathF.Max(0f, desc.StepUp),
+                    StickToFloor         = MathF.Max(0f, desc.StickToFloor),
                 };
+                // The crouched capsule: the same radius, shorter, its base still at the feet.
+                if (desc.CrouchHeight > 0f && desc.CrouchHeight < desc.Height)
+                {
+                    float crouchHalf = MathF.Max(0f, desc.CrouchHeight * 0.5f - desc.Radius);
+                    using var crouchOffset = new JPH.Vec3(desc.ShapeOffset.X, crouchHalf + desc.Radius + desc.ShapeOffset.Y, desc.ShapeOffset.Z);
+                    cs.CrouchCapsule      = new JPH.CapsuleShape(crouchHalf, desc.Radius);
+                    cs.CrouchRts          = new JPH.RotatedTranslatedShape(crouchOffset, identRot, cs.CrouchCapsule);
+                    cs.CrouchInnerCapsule = new JPH.CapsuleShape(crouchHalf * InnerFraction, innerR);
+                    cs.CrouchInnerRts     = new JPH.RotatedTranslatedShape(crouchOffset, identRot, cs.CrouchInnerCapsule);
+                }
+                _charStates[h] = cs;
             }
 
             return new CharacterHandle(h);
@@ -877,6 +931,36 @@ namespace GameEditor.Framework.Physics
             }
         }
 
+        public bool SetCharacterCrouched(CharacterHandle handle, bool crouched)
+        {
+            if (_physics == null || !_charStates.TryGetValue(handle.Value, out var state) || state.CrouchRts == null) return !crouched;
+            if (state.Crouched == crouched) return true;
+            _charTempAlloc ??= new JPH.TempAllocatorImpl(4 * 1024 * 1024);
+            using var bpFilter    = _physics.GetDefaultBroadPhaseLayerFilter(ObjLayerMoving);
+            using var layerFilter = _physics.GetDefaultLayerFilter(ObjLayerMoving);
+            using var bodyFilter  = new JPH.BodyFilter();
+            using var shapeFilter = new JPH.ShapeFilter();
+            var shape = crouched ? (JPH.RotatedTranslatedShape)state.CrouchRts : state.RotTransShape;
+            // Standing up is refused while anything is in the way of the taller shape (Jolt's own test: the shape may
+            // overlap by no more than the penetration slop, 1.5 x 0.02 m as its character sample does).
+            if (!state.Character.SetShape(shape, 0.03f, bpFilter, layerFilter, bodyFilter, shapeFilter, _charTempAlloc)) return false;
+            state.Character.SetInnerBodyShape(crouched ? state.CrouchInnerRts! : state.InnerRotTransShape);
+            state.Crouched = crouched;
+            return true;
+        }
+
+        public bool IsCharacterCrouched(CharacterHandle handle)
+            => _charStates.TryGetValue(handle.Value, out var state) && state.Crouched;
+
+        public void SetCharacterHeld(CharacterHandle handle, bool held)
+        {
+            if (!_charStates.TryGetValue(handle.Value, out var state) || state.Held == held) return;
+            state.Held = held;
+            using var zero = new JPH.Vec3(0f, 0f, 0f);
+            state.Character.SetLinearVelocity(zero);
+            state.DesiredVelocity = Vector3.Zero;
+        }
+
         public bool IsCharacterGrounded(CharacterHandle handle)
         {
             if (_charStates.TryGetValue(handle.Value, out var state))
@@ -916,7 +1000,11 @@ namespace GameEditor.Framework.Physics
 
             // Lower centre-of-mass for stability
             using var comOff = new JPH.Vec3(0f, desc.COMOffsetY, 0f);
-            using var comSS  = new JPH.OffsetCenterOfMassShapeSettings(comOff, bodyBox);
+            // the box moved to ChassisCenter in the body's space (a model whose origin is on the ground)
+            using var boxAt  = new JPH.Vec3(desc.ChassisCenter.X, desc.ChassisCenter.Y, desc.ChassisCenter.Z);
+            using var noTurn = new JPH.Quat(0f, 0f, 0f, 1f);
+            using var placed = new JPH.RotatedTranslatedShapeSettings(boxAt, noTurn, bodyBox);
+            using var comSS  = new JPH.OffsetCenterOfMassShapeSettings(comOff, desc.ChassisCenter == Vector3.Zero ? bodyBox : placed);
 
             // ── Create chassis body ──────────────────────────────────────────
             using var carCS = new JPH.BodyCreationSettings();
@@ -1008,6 +1096,22 @@ namespace GameEditor.Framework.Physics
 
                 ctrlSettings.mEngine.mMaxTorque     = desc.MaxEngineTorque;
                 ctrlSettings.mTransmission.mClutchStrength = desc.ClutchStrength;
+                // The drivetrain beyond torque and clutch (each 0 / empty keeps Jolt's own default).
+                if (desc.MinRPM > 0f) ctrlSettings.mEngine.mMinRPM = desc.MinRPM;
+                if (desc.MaxRPM > 0f) ctrlSettings.mEngine.mMaxRPM = desc.MaxRPM;
+                ctrlSettings.mTransmission.mMode = desc.ManualGears ? JPH.ETransmissionMode.Manual : JPH.ETransmissionMode.Auto;
+                if (desc.GearRatios is { Length: > 0 } gears)
+                {
+                    ctrlSettings.mTransmission.mGearRatios.Clear();
+                    foreach (float g in gears) ctrlSettings.mTransmission.mGearRatios.PushBack(g);
+                }
+                if (desc.ReverseRatio < 0f)
+                {
+                    ctrlSettings.mTransmission.mReverseGearRatios.Clear();
+                    ctrlSettings.mTransmission.mReverseGearRatios.PushBack(desc.ReverseRatio);
+                }
+                if (desc.ShiftUpRPM > 0f) ctrlSettings.mTransmission.mShiftUpRPM = desc.ShiftUpRPM;
+                if (desc.ShiftDownRPM > 0f) ctrlSettings.mTransmission.mShiftDownRPM = desc.ShiftDownRPM;
 
                 // Add wheels
                 for (int i = 0; i < wheelCount; i++)
@@ -1023,6 +1127,7 @@ namespace GameEditor.Framework.Physics
                     ws.mSuspensionSpring.mDamping   = wd.SuspDamping;
                     ws.mMaxSteerAngle       = wd.MaxSteerAngle;
                     ws.mMaxHandBrakeTorque  = wd.MaxHandBrakeTorque;
+                    if (wd.MaxBrakeTorque > 0f) ws.mMaxBrakeTorque = wd.MaxBrakeTorque;
                     vehicleSettings.VehicleSettingsAddWheel(ws);
                 }
                 vehicleSettings.VehicleSettingsSetController(ctrlSettings);
@@ -1045,7 +1150,7 @@ namespace GameEditor.Framework.Physics
                         using var d = new JPH.VehicleDifferentialSettings();
                         d.mLeftWheel  = 0;
                         d.mRightWheel = 1;
-                        ctrlSettings.mDifferentials.PushBack(d);
+                        Diff(d, desc); ctrlSettings.mDifferentials.PushBack(d);
                     }
                 }
                 else if (wheelCount == 2)
@@ -1054,7 +1159,7 @@ namespace GameEditor.Framework.Physics
                     using var d = new JPH.VehicleDifferentialSettings();
                     d.mLeftWheel  = drivenLeft.Count > 0  ? drivenLeft[0]  : 1;
                     d.mRightWheel = drivenRight.Count > 0 ? drivenRight[0] : 1;
-                    ctrlSettings.mDifferentials.PushBack(d);
+                    Diff(d, desc); ctrlSettings.mDifferentials.PushBack(d);
                 }
                 else
                 {
@@ -1063,7 +1168,8 @@ namespace GameEditor.Framework.Physics
                         using var d = new JPH.VehicleDifferentialSettings();
                         d.mLeftWheel  = a < drivenLeft.Count  ? drivenLeft[a]  : -1;
                         d.mRightWheel = a < drivenRight.Count ? drivenRight[a] : -1;
-                        ctrlSettings.mDifferentials.PushBack(d);
+                        d.mEngineTorqueRatio = 1f / axleCount;     // the engine's torque shared between the driven axles (Jolt: they add up to 1)
+                        Diff(d, desc); ctrlSettings.mDifferentials.PushBack(d);
                     }
                 }
 
@@ -1073,10 +1179,12 @@ namespace GameEditor.Framework.Physics
                     using var arbFront = new JPH.VehicleAntiRollBar();
                     arbFront.mLeftWheel  = 0;
                     arbFront.mRightWheel = 1;
+                    if (desc.AntiRollStiffness > 0f) arbFront.mStiffness = desc.AntiRollStiffness;
                     vehicleSettings.mAntiRollBars.PushBack(arbFront);
                     using var arbRear = new JPH.VehicleAntiRollBar();
                     arbRear.mLeftWheel  = 2;
                     arbRear.mRightWheel = 3;
+                    if (desc.AntiRollStiffness > 0f) arbRear.mStiffness = desc.AntiRollStiffness;
                     vehicleSettings.mAntiRollBars.PushBack(arbRear);
                 }
 
@@ -1122,6 +1230,35 @@ namespace GameEditor.Framework.Physics
             _bodyInterface?.RemoveBody(state.CarBodyId);
             _bodyInterface?.DestroyBody(state.CarBodyId);
             state.Dispose();
+        }
+
+        // A differential's final drive and limited slip (0 keeps Jolt's own default).
+        private static void Diff(JPH.VehicleDifferentialSettings d, VehicleDesc desc)
+        {
+            if (desc.DifferentialRatio > 0f) d.mDifferentialRatio = desc.DifferentialRatio;
+            if (desc.LimitedSlipRatio > 0f) d.mLimitedSlipRatio = desc.LimitedSlipRatio;
+        }
+
+        public bool GetVehicleDrive(VehicleHandle handle, out float speed, out float rpm, out int gear)
+        {
+            speed = rpm = 0f; gear = 0;
+            if (!_vehicleStates.TryGetValue(handle.Value, out var state) || state.Type == ECS.Components.VehicleType.Tracked) return false;
+            var ctrl = state.Constraint.GetWheeledController();
+            if (ctrl == null || _bodyInterface == null) return false;
+            rpm = ctrl.GetEngine().GetCurrentRPM();
+            gear = ctrl.GetTransmission().GetCurrentGear();
+            using var v = _bodyInterface.GetLinearVelocity(state.CarBodyId);
+            using var r = _bodyInterface.GetRotation(state.CarBodyId);
+            var fwd = Vector3.Transform(Vector3.UnitZ, new Quaternion(r.GetX(), r.GetY(), r.GetZ(), r.GetW()));
+            speed = Vector3.Dot(new Vector3(v.GetX(), v.GetY(), v.GetZ()), fwd);
+            return true;
+        }
+
+        public void SetVehicleGear(VehicleHandle handle, int gear)
+        {
+            if (!_vehicleStates.TryGetValue(handle.Value, out var state) || state.Type == ECS.Components.VehicleType.Tracked) return;
+            var ctrl = state.Constraint.GetWheeledController();
+            ctrl?.GetTransmission().Set(gear, 1f);
         }
 
         public void SetVehicleInput(VehicleHandle handle, float steer, float throttle, float brake, float handBrake)
@@ -1261,6 +1398,7 @@ namespace GameEditor.Framework.Physics
             foreach (var state in _charStates.Values)
             {
                 var ch = state.Character;
+                if (state.Held) { state.DesiredVelocity = Vector3.Zero; continue; }   // a scripted move places it (E2)
 
                 ch.UpdateGroundVelocity();
 
@@ -1299,6 +1437,9 @@ namespace GameEditor.Framework.Physics
                 using var newVelJph = new JPH.Vec3(newVel.X, newVel.Y, newVel.Z);
                 ch.SetLinearVelocity(newVelJph);
 
+                // Its own step up and stick to the floor (E2); 0 turns each off (Jolt tests them for zero).
+                extSettings.mWalkStairsStepUp.Set(0f, state.StepUp, 0f);
+                extSettings.mStickToFloorStepDown.Set(0f, -state.StickToFloor, 0f);
                 ch.ExtendedUpdate(dt, gravVec, extSettings, bpFilter, layerFilter, bodyFilter, shapeFilter, _charTempAlloc);
 
                 // Desired velocity is consumed each physics step; caller refreshes it every frame.

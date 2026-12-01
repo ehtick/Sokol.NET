@@ -89,6 +89,8 @@ public class TextBox : Widget
     public Font?    Font             { get; set; }
     public float    FontSize         { get; set; } = 0f;
     public TextAlign Align           { get; set; } = TextAlign.Left;
+    /// <summary>The room between the box's edges and its text (a search box's icons sit in it).</summary>
+    public Thickness TextInsets      { get; set; } = new Thickness(4, 0, 4, 0);
 
     /// <summary>When true, typed and pasted characters are forced to uppercase as they're inserted, so the
     /// field reads back in capitals on every platform regardless of OS/soft-keyboard casing. Used for
@@ -97,6 +99,12 @@ public class TextBox : Widget
 
     public event Action<string>? TextChanged;
     public event Action?         Submitted;
+
+    /// <summary>On desktop, Enter (after <see cref="Submitted"/>) moves the focus to the next field, as a form does - the
+    /// default. An app whose fields are not one form (an editor: a search box beside an Inspector, a Lighting panel)
+    /// turns it off: Enter then commits and the focus stays where it is (Tab still moves on). Without it, Enter in the
+    /// editor's Hierarchy search sent the focus to a field of the Lighting panel.</summary>
+    public static bool EnterMovesFocus = true;
 
     /// <summary>Raised when the box loses keyboard focus — the commit-on-blur partner to
     /// <see cref="Submitted"/> (Enter). A field that only commits on Enter silently drops an edit when
@@ -133,7 +141,7 @@ public class TextBox : Widget
         var theme  = ThemeManager.Current;
         var bounds = new Rect(0, 0, Bounds.Width, Bounds.Height);
         float cr   = theme.InputCornerRadius;
-        var inner  = bounds.Deflate(new Thickness(4, 0, 4, 0));
+        var inner  = bounds.Deflate(TextInsets);
 
         _innerLeft  = inner.X;
         _innerWidth = inner.Width;
@@ -222,7 +230,8 @@ public class TextBox : Widget
             renderer.DrawText(inner.X + phOffset - _alignOffset, cy, Placeholder, PlaceholderColor ?? theme.PlaceholderColor);
         }
         else
-            renderer.DrawText(inner.X, cy, display, ForeColor ?? theme.TextColor);
+            renderer.DrawText(inner.X, cy, IsFocused ? display : UnfocusedDisplay(renderer, display, inner.Width),
+                              ForeColor ?? theme.TextColor);
 
         // Blinking caret (only when focused, blinks at ~1 Hz)
         if (IsFocused && CaretVisible())
@@ -340,7 +349,7 @@ public class TextBox : Widget
 
         char ch = (char)e.CharCode;
         if (Uppercase) ch = char.ToUpperInvariant(ch);
-        if (!IsCharAllowed(ch)) return false;
+        if (!IsCharAllowedReplacingSelection(ch)) return false;
         SaveUndo();
         DeleteSelection();
         _sb.Insert(_cursor, ch);
@@ -442,7 +451,7 @@ public class TextBox : Widget
             case KEY_KP_ENTER:
                 Submitted?.Invoke();
 #if !__ANDROID__ && !__IOS__
-                Screen.Instance?.Focus.MoveFocusNext();
+                if (EnterMovesFocus) Screen.Instance?.Focus.MoveFocusNext();
 #endif
                 return true;
         }
@@ -475,6 +484,22 @@ public class TextBox : Widget
     }
 
     // ─── Helpers – editing ────────────────────────────────────────────────────
+    // A typed char replaces the selection, so IsCharAllowed must judge the text (and cursor) it
+    // lands in — e.g. NumberInput's leading '-' after select-all. The text is restored either way.
+    private bool IsCharAllowedReplacingSelection(char ch)
+    {
+        if (_selStart < 0 || _selStart == _cursor) return IsCharAllowed(ch);
+        string text = _sb.ToString();
+        int cursor = _cursor;
+        int s = Math.Min(_selStart, _cursor), e = Math.Max(_selStart, _cursor);
+        _sb.Remove(s, e - s);
+        _cursor = s;
+        bool ok = IsCharAllowed(ch);
+        _sb.Clear().Append(text);
+        _cursor = cursor;
+        return ok;
+    }
+
     private void DeleteSelection()
     {
         if (_selStart < 0) return;
@@ -586,8 +611,21 @@ public class TextBox : Widget
             _charXCache[i] = renderer.MeasureText(display[..i]);
     }
 
+    /// <summary>
+    /// While unfocused, show the start of a text wider than the box instead of keeping the (end) caret in view —
+    /// a number like "-0.14" in a narrow field then reads "-0.1", not ".14". Set by <see cref="NumberInput"/>.
+    /// </summary>
+    protected bool ShowStartWhenUnfocused { get; init; }
+
+    /// <summary>
+    /// The text drawn while unfocused, given the text and the room for it (font set); default: the text itself. Editing,
+    /// the caret and hit-testing always use the real text.
+    /// </summary>
+    protected virtual string UnfocusedDisplay(Renderer renderer, string text, float width) => text;
+
     private void UpdateScroll()
     {
+        if (!IsFocused && ShowStartWhenUnfocused) { _scrollX = 0; return; }
         if (_charXCache.Length == 0 || _innerWidth <= 0) return;
         float cx = _cursor < _charXCache.Length ? _charXCache[_cursor] : 0f;
 

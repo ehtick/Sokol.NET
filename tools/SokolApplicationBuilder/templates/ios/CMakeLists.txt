@@ -53,7 +53,7 @@ set_target_properties(TEMPLATE_PROJECT_NAME-ios-app PROPERTIES
     XCODE_ATTRIBUTE_CLANG_ENABLE_OBJC_ARC "YES"   # iOS builds with ARC, like the sokol framework the app embeds (ext/CMakeLists.txt)
     MACOSX_BUNDLE_GUI_IDENTIFIER "TEMPLATE_BUNDLE_ID"
     MACOSX_BUNDLE_BUNDLE_NAME "TEMPLATE_BUNDLE_DISPLAY_NAME"
-    MACOSX_BUNDLE_BUNDLE_VERSION "TEMPLATE_APP_VERSION"
+    MACOSX_BUNDLE_BUNDLE_VERSION "TEMPLATE_BUILD_NUMBER"
     MACOSX_BUNDLE_SHORT_VERSION_STRING "TEMPLATE_APP_VERSION"
     XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED "YES"
     XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED "YES"
@@ -105,6 +105,17 @@ foreach(LPROJ ${LOCALIZATION_DIRS})
         MACOSX_PACKAGE_LOCATION "Resources"
     )
 endforeach()
+
+# What a model is made from is not packed: a project's Blender files (.blend, and the backups Blender leaves beside
+# them) leave the bundle after its resources are copied and before it is signed. The app reads the model exported
+# beside each (ship.blend.glb). A project with no such file gets no step.
+file(GLOB_RECURSE SOURCE_ONLY_ASSETS "${ASSETS_DIR}/*.blend" "${ASSETS_DIR}/*.blend[0-9]" "${ASSETS_DIR}/*.blend[0-9][0-9]")
+if(SOURCE_ONLY_ASSETS)
+    add_custom_command(TARGET TEMPLATE_PROJECT_NAME-ios-app POST_BUILD
+        COMMAND find "$<TARGET_BUNDLE_CONTENT_DIR:TEMPLATE_PROJECT_NAME-ios-app>" -type f "(" -name "*.blend" -o -name "*.blend[0-9]" -o -name "*.blend[0-9][0-9]" ")" -delete
+        COMMENT "Leaving Blender source files out of the app"
+        VERBATIM)
+endif()
 
 # Set development team if provided
 if(DEFINED DEVELOPMENT_TEAM)

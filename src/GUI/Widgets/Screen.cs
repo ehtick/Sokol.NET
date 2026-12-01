@@ -85,6 +85,13 @@ public sealed class Screen : Widget
     public float LogicalWidth  { get; private set; }
     public float LogicalHeight { get; private set; }
 
+    /// <summary>
+    /// Framebuffer pixels per logical unit for pointer events, when the app draws its UI at a scale of its own (an
+    /// editor's Interface Scale: the DPI scale times the user's choice) — the value it passes to <see cref="Update"/>
+    /// and <see cref="Draw"/>. 0 (the default): the display's DPI scale, as before.
+    /// </summary>
+    public float PointerScale { get; set; }
+
     // ─── Safe area ───────────────────────────────────────────────────────────
     /// <summary>
     /// The display's safe-area insets in LOGICAL px — the band a notch, Dynamic Island, punch-hole
@@ -168,14 +175,60 @@ public sealed class Screen : Widget
     /// so clicks on overlay regions outside the widget's Bounds still reach it.
     /// </summary>
     private static Widget? _activePopup;
+    private static Widget? _activePopupRoot;   // the root of the window it is drawn in (null: the main window)
+
+    /// <summary>
+    /// A widget drawn as the root of another OS window (an editor's panel in a window of its own): the same renderer,
+    /// the window's size and scale, inside a pass the caller began on that window's swapchain. Its popups (a menu
+    /// opened in it) are drawn in it, over it.
+    /// </summary>
+    public void DrawRoot(Widget root, float width, float height, float dpiScale)
+    {
+        if (Renderer == null || Renderer.VGContext == IntPtr.Zero) return;
+        Renderer.BeginFrame(width, height, dpiScale);
+        root.Bounds = new Rect(0, 0, width, height);
+        root.PerformLayout(Renderer, true);
+        root.Draw(Renderer);
+        if (_activePopup != null && ReferenceEquals(_activePopupRoot, root))
+        {
+            Renderer.Save();
+            var sp = _activePopup.ScreenPosition;
+            Renderer.Translate(sp.X, sp.Y);
+            _activePopup.DrawPopupOverlay(Renderer);
+            Renderer.Restore();
+        }
+        Renderer.EndFrame();
+    }
+
+    /// <summary>The widget under a point of a window's root: its popup first (one opened in that window), then its tree.</summary>
+    public Widget? HitTestIn(Widget root, Vector2 point)
+    {
+        if (ReferenceEquals(root, this)) return HitTestDeep(point);
+        if (_activePopup != null && ReferenceEquals(_activePopupRoot, root) && _activePopup.HitTest(_activePopup.ToLocal(point))) return _activePopup;
+        return root.HitTestDeep(point);
+    }
+
+    /// <summary>The root of the window the open popup is in (null: the main window, or none open).</summary>
+    public static Widget? ActivePopupRoot => _activePopup != null ? _activePopupRoot : null;
 
     private NotificationHost _notificationHost = new();
 
     public static bool HasActivePopup => _activePopup != null;
 
+    /// <summary>The popup that currently owns input (open menu, context menu, combo drop-down), or null.</summary>
+    public static Widget? ActivePopup => _activePopup;
+
+    /// <summary>Frame overlays as of the last <see cref="Draw"/> (widget + screen bounds), for inspection tools.</summary>
+    public System.Collections.Generic.IReadOnlyList<(Widget Widget, Rect Bounds)> FrameOverlays => _hitTestOverlays;
+
+    /// <summary>Top overlays (modal dialogs) as of the last <see cref="Draw"/>, for inspection tools.</summary>
+    public System.Collections.Generic.IReadOnlyList<(Widget Widget, Rect Bounds)> TopOverlays => _topOverlaysToDraw;
+
     public static void SetActivePopup(Widget? popup)
     {
         _activePopup = popup;
+        // The window it opened in (another OS window's root while its events are dispatched; null: the main window).
+        _activePopupRoot = popup != null ? _instance?.Input?.HitRoot : null;
     }
 
     /// <summary>
@@ -313,8 +366,10 @@ public sealed class Screen : Widget
         // if (logLayout)
         //     Sokol.SLog.Info($"GUI.Layout[{DbgFrame}]: filling {Children.Count} root children to {width:F0}x{height:F0}", "Sokol.GUI");
 
-        foreach (var child in Children)
+        var roots = Children;                            // (indexed: a foreach over IReadOnlyList allocates every frame)
+        for (int k = 0; k < roots.Count; k++)
         {
+            var child = roots[k];
             child.Bounds = new Rect(0, 0, width, height);
             child.PerformLayout(Renderer, true);
             // if (logLayout)
@@ -364,11 +419,16 @@ public sealed class Screen : Widget
         // Drag ghost on top of popups/notifications, under tooltip.
         Drag.DrawGhost(Renderer);
 
-        // Draw tooltip overlay on top of everything else.
+        // Draw tooltip overlay on top of everything else. With a layer drawn after this frame (ImGui in the GameEditor)
+        // it is drawn invisibly here - its glyphs baked in this frame's atlas - and for real by DrawActivePopupOverlay,
+        // over that layer (the Scene view hid a tooltip that reached over it).
         var tip = TooltipControl.Shared;
+        _tooltipDeferred = !drawActiveOverlay && tip.Visible;
         if (tip.Visible)
         {
+            tip.Place(Renderer);
             Renderer.Save();
+            if (_tooltipDeferred) Renderer.SetGlobalAlpha(0f);
             Renderer.Translate(tip.Bounds.X, tip.Bounds.Y);
             tip.Draw(Renderer);
             Renderer.Restore();
@@ -388,7 +448,7 @@ public sealed class Screen : Widget
         //    frame finds them already in the atlas and never re-flushes it.
         if (drawActiveOverlay)
         {
-            if (_activePopup != null)
+            if (_activePopup != null && _activePopupRoot == null)
             {
                 Renderer.Save();
                 var sp = _activePopup.ScreenPosition;
@@ -408,7 +468,7 @@ public sealed class Screen : Widget
         }
         else
         {
-            if (_activePopup != null)
+            if (_activePopup != null && _activePopupRoot == null)
             {
                 Renderer.Save();
                 Renderer.SetGlobalAlpha(0f);
@@ -432,22 +492,37 @@ public sealed class Screen : Widget
         }
     }
 
+    private bool _tooltipDeferred;   // the tooltip waits for DrawActivePopupOverlay (a layer is drawn between)
+
     /// <summary>
-    /// Draws the active popup overlay in a separate NanoVG pass.
+    /// Draws the active popup overlay, and the tooltip over it, in a separate NanoVG pass.
     /// Call this AFTER any layered rendering (e.g. ImGui) that should appear
-    /// below the popup, so the popup renders on top of those layers.
+    /// below the popup, so the popup and the tooltip render on top of those layers.
     /// </summary>
     public void DrawActivePopupOverlay(float width, float height, float dpiScale)
     {
         if (Renderer == null || Renderer.VGContext == IntPtr.Zero) return;
-        if (_activePopup == null) return;
+        bool popup = _activePopup != null && _activePopupRoot == null;
+        var tip = TooltipControl.Shared;
+        bool tooltip = _tooltipDeferred && tip.Visible;
+        if (!popup && !tooltip) return;
 
         Renderer.BeginFrame(width, height, dpiScale);
-        var sp = _activePopup.ScreenPosition;
-        Renderer.Save();
-        Renderer.Translate(sp.X, sp.Y);
-        _activePopup.DrawPopupOverlay(Renderer);
-        Renderer.Restore();
+        if (popup)
+        {
+            var sp = _activePopup!.ScreenPosition;
+            Renderer.Save();
+            Renderer.Translate(sp.X, sp.Y);
+            _activePopup.DrawPopupOverlay(Renderer);
+            Renderer.Restore();
+        }
+        if (tooltip)
+        {
+            Renderer.Save();
+            Renderer.Translate(tip.Bounds.X, tip.Bounds.Y);
+            tip.Draw(Renderer);
+            Renderer.Restore();
+        }
         Renderer.EndFrame();
     }
 
@@ -523,15 +598,9 @@ public sealed class Screen : Widget
 
     public override Widget? HitTestDeep(Vector2 screenPoint)
     {
-        // Top overlays (modal dialogs drawn above ImGui) get first claim on input.
-        for (int i = _topHitTest.Length - 1; i >= 0; i--)
-        {
-            var hit = _topHitTest[i].Widget.HitTestDeep(screenPoint);
-            if (hit != null) return hit;
-        }
-
-        // Popup has highest priority (may extend beyond widget bounds).
-        if (_activePopup != null)
+        // The open popup is drawn last, over everything — over a top overlay too: a drop-down opened inside a
+        // dialog lies over the dialog's rows, and a click on one of its items is the drop-down's.
+        if (_activePopup != null && _activePopupRoot == null)   // a popup of another window is not here
         {
             // Ask the popup to test the point using its own local coordinate space.
             var local = _activePopup.ToLocal(screenPoint);
@@ -543,6 +612,13 @@ public sealed class Screen : Widget
             // Mouse is outside the popup — do NOT dismiss here (dismissal
             // happens only on click via DismissActivePopupIfNeeded).
             // Fall through so overlays and other widgets can be hovered.
+        }
+
+        // Top overlays (modal dialogs drawn above ImGui) come before everything below them.
+        for (int i = _topHitTest.Length - 1; i >= 0; i--)
+        {
+            var hit = _topHitTest[i].Widget.HitTestDeep(screenPoint);
+            if (hit != null) return hit;
         }
 
         // Frame overlays draw on top of screen children — check them before normal tree walk.

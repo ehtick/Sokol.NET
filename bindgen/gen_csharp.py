@@ -39,7 +39,9 @@ module_names = {
     'manifold_': 'Manifoldc',
     'sfs_':      'SFilesystem',
     'scap_':     'SCapture',
+    'smeshopt_': 'SMeshopt',
     'ssafe_':    'SSafeArea',
+    'ssens_':    'SSens',
     'nvg':       'NanoVG',
     'nsvg':      'NanoSVG',
     'ma_':       'MiniAudio',
@@ -72,6 +74,7 @@ default_output_dir = '../src/sokol/generated'
 # Extra include directories for clang, per prefix (relative to bindgen/)
 extra_include_dirs = {
     'manifold_': ['../ext/manifold/bindings/c/include'],
+    'smeshopt_': ['../ext/cgltf'],   # sokol_meshopt.h includes "cgltf.h" (on the native build's include path)
 }
 
 # Extra hand-written declarations to emit at the top of a generated class, per prefix.
@@ -117,7 +120,9 @@ library_names = {
     'manifold_': 'manifoldc',  # manifoldc uses separate library
     'sfs_':      'sokol',
     'scap_':     'sokol',
+    'smeshopt_': 'sokol',
     'ssafe_':    'sokol',
+    'ssens_':    'sokol',
     'nvg':       'sokol',
     'nsvg':      'sokol',
     'ma_':       'miniaudio',
@@ -155,7 +160,9 @@ c_source_paths = {
     'manifold_': 'c/manifoldc.c',  # manifoldc has its own CMake build — no single .c source
     'sfs_':      'c/sokol_filesystem.c',
     'scap_':     'c/sokol_capture.c',
+    'smeshopt_': 'c/sokol_meshopt.c',
     'ssafe_':    'c/sokol_safearea.c',
+    'ssens_':    'c/sokol_sensors.c',
     'nvg':       'c/nanovg.c',
     'nsvg':      'c/nanosvg.c',
     'ma_':       'c/miniaudio.c',
@@ -1007,6 +1014,17 @@ def gen_struct(decl, prefix):
             l(f"    public {as_csharp_struct_type(extract_ptr_type(field_type), prefix)}* {field_name};")
         elif is_struct_ptr_ptr(field_type):
             l(f"    public {as_csharp_struct_type(extract_ptr_type(field_type), prefix)}** {field_name};")
+        elif re.match(r"^\w+(Fcn|Callback) \*$", field_type):
+            # a pointer to a function typedef (b2FrictionCallback*, b2EnqueueTaskCallback*): pointer-sized. Dropping it
+            # shifted every later field and made b2WorldDef 64 bytes in C# against 96 in C.
+            l(f"    public IntPtr {field_name};")
+        elif re.match(r"^(const )?struct \w+ \*$", field_type):
+            # a pointer to a struct named with the `struct` keyword (b2DynamicTree.nodes = struct b2TreeNode *)
+            base = extract_ptr_type(field_type)
+            if is_struct_type(base):
+                l(f"    public {as_csharp_struct_type(base, prefix)}* {field_name};")
+            else:
+                l(f"    public IntPtr {field_name};")
         elif util.is_func_ptr(field_type):
             args = funcptr_args_c(field_type, prefix)
             if args != "":
@@ -1173,8 +1191,16 @@ def gen_func_csharp(decl, prefix):
         l("{")
         l(f"    {csharp_res_type} result = default;")
         if decl['params']:
-            param_names = [check_name_override(param['name']) for param in decl['params']]
-            param_list = ", ".join(param_names)
+            # forward each argument with the modifier its C# parameter has: a `ref float x` is passed on as `ref x`
+            # (a bare `x` did not compile under WEB: Box3D's b3DynamicTree_QueryClosest)
+            def fwd(param):
+                name = check_name_override(param['name'])
+                cs_type = as_csharp_arg_type(f" {name}", check_type_override(c_func_name, param['name'], param['type']), prefix)
+                for mod in ("ref ", "out "):
+                    if cs_type.startswith(mod):
+                        return mod + name
+                return name
+            param_list = ", ".join(fwd(param) for param in decl['params'])
             l(f"    {csharp_func_name}_internal(ref result, {param_list});")
         else:
             l(f"    {csharp_func_name}_internal(ref result);")

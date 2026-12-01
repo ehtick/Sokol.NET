@@ -30,6 +30,7 @@ using System.Runtime.InteropServices;
 using GameEditor.Framework.Core;
 using GameEditor.Framework.ECS;
 using GameEditor.Framework.ECS.Components;
+using GameEditor.Framework.Renderer.Server.Lod;
 using GameEditor.Framework.Renderer.Server.Materials;
 using GameEditor.Framework.Renderer.Server.Resources;
 using GameEditor.Framework.Renderer.Server.Animation;
@@ -41,6 +42,16 @@ namespace GameEditor.Framework.Renderer.Server.Assets
 {
     public static class GltfImporter
     {
+        private static readonly Dictionary<string, (string Mesh, string? Material, Matrix4x4 World)[]> _placements = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// §9.2: a model's static meshes where its nodes put them (each primitive's key, its material's - a PBR material
+        /// is the draw's, not its sub-mesh's - and its node's world matrix), as
+        /// its last import or preload read them - a model drawn without entities (an editor's thumbnail). Null before
+        /// the model was read. Skinned and morphing meshes are not in it.
+        /// </summary>
+        public static (string Mesh, string? Material, Matrix4x4 World)[]? Placements(string path) =>
+            _placements.TryGetValue(path, out var p) ? p : null;
         /// <summary>
         /// Imports the glTF/GLB at <paramref name="assetsRelativePath"/> (e.g. "Models/Helmet.glb",
         /// resolved against the current project's Assets folder via SFilesystem). Registers all
@@ -67,6 +78,24 @@ namespace GameEditor.Framework.Renderer.Server.Assets
             => Start(assetsRelativePath, meshReg, matReg, texCache, world, buildEntities: false,
                      _ => onComplete?.Invoke());
 
+        /// <summary>
+        /// Reads a model's file again and replaces what was registered from it, key for key, without creating
+        /// entities: a mesh and a material keep their id, the file's textures are made anew, and a mesh key the
+        /// new file no longer has is removed. When the file cannot be read or parsed, nothing is touched.
+        /// <paramref name="onComplete"/>: whether it was read, and the mesh keys that were removed.
+        /// </summary>
+        public static void ReimportAsync(
+            string assetsRelativePath,
+            MeshRegistry meshReg, MaterialRegistry matReg, TextureCache texCache, ECSWorld world,
+            Action<bool, IReadOnlyList<string>>? onComplete = null)
+        {
+            Logger.Info($"[glTF] reading '{assetsRelativePath}' again");
+            ImportJob? job = null;
+            job = new ImportJob(assetsRelativePath, meshReg, matReg, texCache, world, buildEntities: false,
+                                _ => onComplete?.Invoke(job!.Succeeded, job.Lost)) { Replace = true };
+            LoadFile(GameEditor.Framework.Assets.AssetLibrary.FileOf(assetsRelativePath), job.OnMainFileLoaded);
+        }
+
         private static void Start(
             string assetsRelativePath,
             MeshRegistry meshReg, MaterialRegistry matReg, TextureCache texCache, ECSWorld world,
@@ -74,7 +103,8 @@ namespace GameEditor.Framework.Renderer.Server.Assets
         {
             Logger.Info($"[glTF] {(buildEntities ? "importing" : "preloading")} '{assetsRelativePath}' (project: {ConfigManager.ProjectFolder ?? "<none>"})");
             var job = new ImportJob(assetsRelativePath, meshReg, matReg, texCache, world, buildEntities, onComplete);
-            LoadFile(assetsRelativePath, job.OnMainFileLoaded);
+            // The keys are the model's own ("Models/ship.blend#m0p0"); a .blend's bytes are in the GLB beside it.
+            LoadFile(GameEditor.Framework.Assets.AssetLibrary.FileOf(assetsRelativePath), job.OnMainFileLoaded);
         }
 
         // Loads an Assets-relative file cross-platform. On DESKTOP the editor targets an external
@@ -123,6 +153,13 @@ namespace GameEditor.Framework.Renderer.Server.Assets
             private bool _failed;
             private bool _done;
 
+            /// <summary>Replace what is registered under this file's keys (a file read again), not keep it.</summary>
+            public bool Replace;
+            /// <summary>The scene was built: the file was read and parsed and its resources are registered.</summary>
+            public bool Succeeded;
+            /// <summary>With <see cref="Replace"/>: mesh keys that were registered from the file and are not in it now.</summary>
+            public readonly List<string> Lost = new();
+
             public ImportJob(string path, MeshRegistry meshReg, MaterialRegistry matReg,
                              TextureCache texCache, ECSWorld world, bool buildEntities, Action<Entity?>? onComplete)
             {
@@ -147,6 +184,15 @@ namespace GameEditor.Framework.Renderer.Server.Assets
                 cgltf_data* data = null;
                 cgltf_result r = cgltf_parse(options, (void*)_mainPin.AddrOfPinnedObject(),
                                              (nuint)buffer.Length, out data);
+                if (r == cgltf_result.cgltf_result_invalid_gltf && GltfSceneRoots.Fixed(buffer) is { } fixedFile)
+                {
+                    // A scene that lists a child node as a root (an exporter's slip cgltf refuses): read with its roots.
+                    _mainPin.Free();
+                    _mainPin = GCHandle.Alloc(fixedFile, GCHandleType.Pinned);
+                    r = cgltf_parse(options, (void*)_mainPin.AddrOfPinnedObject(), (nuint)fixedFile.Length, out data);
+                    if (r == cgltf_result.cgltf_result_success)
+                        Logger.Warning($"[glTF] '{_path}': its scene lists a child node as a root (the exporter's) - read from that node's root");
+                }
                 if (r != cgltf_result.cgltf_result_success || data == null) { Fail($"cgltf_parse failed ({r})"); return; }
                 _data = data;
                 Logger.Info($"[glTF] parsed '{_path}': {(int)data->meshes_count} mesh(es), "
@@ -233,13 +279,34 @@ namespace GameEditor.Framework.Renderer.Server.Assets
             // ── Stage 3: all bytes present → build the scene ─────────────────────────────────
             private void Finish()
             {
+                if (!DecodeMeshopt()) return;
                 bool ok = false;
                 Entity? result = null;
-                try { result = BuildScene(); ok = true; }
+                try { result = BuildScene(); ok = true; Succeeded = true; }
                 catch (Exception ex) { Logger.Error($"[glTF] {(_buildEntities ? "import" : "preload")} of '{_path}' failed: {ex}"); }
                 Cleanup();
                 if (ok) Logger.Info($"[glTF] {(_buildEntities ? "imported" : "preloaded resources for")} '{_path}'");
                 if (!_done) { _done = true; _onComplete?.Invoke(result); }
+            }
+
+            // EXT_meshopt_compression / KHR_meshopt_compression: every compressed buffer view decoded (meshoptimizer, native:
+            // ext/sokol_meshopt.h) into buffer_view->data, which every cgltf accessor read below uses; cgltf_free frees it.
+            // A file without the extension does not call into it.
+            private bool DecodeMeshopt()
+            {
+                bool any = false;
+                for (int i = 0; i < (int)_data->buffer_views_count && !any; i++) any = _data->buffer_views[i].has_meshopt_compression != 0;
+                if (!any) return true;
+                int decoded = SMeshopt.smeshopt_decode_gltf(_data);
+                if (decoded >= 0) return true;
+                Fail(decoded switch
+                {
+                    -1 => "a compressed buffer (EXT_meshopt_compression) has no bytes",
+                    -2 => "out of memory decoding its compressed geometry",
+                    -4 => "its compressed geometry uses an unknown meshopt mode or filter",
+                    _ => "its compressed geometry (EXT_meshopt_compression) is malformed",
+                });
+                return false;
             }
 
             private void Fail(string why)
@@ -279,6 +346,7 @@ namespace GameEditor.Framework.Renderer.Server.Assets
                 }
 
                 RegisterResources(charMeshPtrs, out var primKeysByMesh, out var primMatsByMesh);
+                RecordPlacements(primKeysByMesh, primMatsByMesh);
 
                 // Character meshes register their GPU meshes + shared animator into
                 // SkinnedCharacterRegistry ALWAYS — even in preload (_buildEntities == false) — so a
@@ -312,6 +380,25 @@ namespace GameEditor.Framework.Renderer.Server.Assets
                 return container;
             }
 
+            // §9.2: each static mesh node's primitives at the node's world matrix (Placements).
+            private void RecordPlacements(Dictionary<IntPtr, string[]> primKeysByMesh, Dictionary<IntPtr, string[]> primMatsByMesh)
+            {
+                var list = new List<(string, string?, Matrix4x4)>();
+                float* wm = stackalloc float[16];
+                for (int ni = 0; ni < (int)_data->nodes_count; ni++)
+                {
+                    cgltf_node* node = &_data->nodes[ni];
+                    if (node->mesh == null || !primKeysByMesh.TryGetValue((IntPtr)node->mesh, out var keys)) continue;
+                    cgltf_node_transform_world(in *node, wm);
+                    var world = new Matrix4x4(wm[0], wm[1], wm[2], wm[3], wm[4], wm[5], wm[6], wm[7],
+                                              wm[8], wm[9], wm[10], wm[11], wm[12], wm[13], wm[14], wm[15]);
+                    primMatsByMesh.TryGetValue((IntPtr)node->mesh, out var mats);
+                    for (int k = 0; k < keys.Length; k++)
+                        if (!string.IsNullOrEmpty(keys[k])) list.Add((keys[k], mats != null && k < mats.Length && !string.IsNullOrEmpty(mats[k]) ? mats[k] : null, world));
+                }
+                _placements[_path] = list.ToArray();
+            }
+
             // Names of every skeleton-joint node across all skins — these are driven by CGltfAnimator,
             // so node animation must NOT also drive them (would double-apply / fight the skinning).
             private HashSet<string> CollectJointNodeNames()
@@ -339,14 +426,23 @@ namespace GameEditor.Framework.Renderer.Server.Assets
             {
                 cgltf_data* data = _data;
 
+                // A file read again: its images are made anew (a cached one would be handed back as it was), and
+                // every material of the file is replaced below, so none keeps a view of an image that is gone.
+                if (Replace) _texCache.DropPrefix($"{_path}#img");
+
                 var matKeyByPtr = new Dictionary<IntPtr, string>();
                 for (int i = 0; i < (int)data->materials_count; i++)
                 {
                     cgltf_material* mat = &data->materials[i];
                     string key = $"{_path}#mat{i}";
-                    _matReg.RegisterPbr(key, BuildMaterial(mat, i));
+                    if (Replace) _matReg.RegisterOrReplacePbr(key, BuildMaterial(mat, i));
+                    else _matReg.RegisterPbr(key, BuildMaterial(mat, i));
                     matKeyByPtr[(IntPtr)mat] = key;
                 }
+                if (Replace)   // a material the file had and has no more: plain, under its key and id
+                    for (int i = (int)data->materials_count; _matReg.GetByKey($"{_path}#mat{i}") != null; i++)
+                        _matReg.RegisterOrReplacePbr($"{_path}#mat{i}", new PbrMaterial { Name = $"mat{i}" });
+                var meshKeys = Replace ? new HashSet<string>(StringComparer.Ordinal) : null;
 
                 primKeysByMesh = new Dictionary<IntPtr, string[]>();
                 primMatsByMesh = new Dictionary<IntPtr, string[]>();
@@ -373,7 +469,10 @@ namespace GameEditor.Framework.Renderer.Server.Assets
 
                         string key = $"{_path}#m{mi}p{pi}";
                         var sub = new ObjSubMesh { MaterialName = "", Vertices = verts, Indices = indices };
-                        if (_meshReg.RegisterMesh(key, new[] { sub }, in bounds) == 0) continue;
+                        var lods = ReadLods(prim, verts.Length);
+                        if ((Replace ? _meshReg.RegisterOrReplaceMesh(key, new[] { sub }, in bounds, lods)
+                                     : _meshReg.RegisterMesh(key, new[] { sub }, in bounds, lods)) == 0) continue;
+                        meshKeys?.Add(key);
 
                         keys.Add(key);
                         mats.Add(prim->material != null && matKeyByPtr.TryGetValue((IntPtr)prim->material, out var mk)
@@ -382,6 +481,18 @@ namespace GameEditor.Framework.Renderer.Server.Assets
 
                     primKeysByMesh[(IntPtr)mesh] = keys.ToArray();
                     primMatsByMesh[(IntPtr)mesh] = mats.ToArray();
+                }
+
+                if (meshKeys != null)   // mesh keys of this file ("<file>#m{i}p{j}") that the new file does not have
+                {
+                    string prefix = $"{_path}#m";
+                    foreach (string key in _meshReg.KeysWithPrefix(prefix))
+                    {
+                        if (meshKeys.Contains(key) || key.Length == prefix.Length || !char.IsAsciiDigit(key[prefix.Length])) continue;
+                        _meshReg.Remove(key);
+                        Lost.Add(key);
+                    }
+                    Lost.Sort(StringComparer.Ordinal);
                 }
 
                 // Rigid/node animation (e.g. ChronographWatch hands). Done here — in BOTH import and
@@ -399,21 +510,18 @@ namespace GameEditor.Framework.Renderer.Server.Assets
             {
                 cgltf_data* data = _data;
 
+                var roots = new List<IntPtr>();
                 if (data->scene != null)
                 {
                     cgltf_scene* scene = data->scene;
-                    for (int i = 0; i < (int)scene->nodes_count; i++)
-                        ImportNode(scene->nodes[i], container, primKeysByMesh, primMatsByMesh);
+                    for (int i = 0; i < (int)scene->nodes_count; i++) roots.Add((IntPtr)scene->nodes[i]);
                 }
                 else
                 {
                     for (int i = 0; i < (int)data->nodes_count; i++)
-                    {
-                        cgltf_node* n = &data->nodes[i];
-                        if (n->parent == null)
-                            ImportNode(n, container, primKeysByMesh, primMatsByMesh);
-                    }
+                        if (data->nodes[i].parent == null) roots.Add((IntPtr)(&data->nodes[i]));
                 }
+                ImportNodes(roots, container, primKeysByMesh, primMatsByMesh, false);
 
                 return container;
             }
@@ -448,9 +556,12 @@ namespace GameEditor.Framework.Renderer.Server.Assets
                     var ex = CGltfSkinExtractor.Extract(data, si);   // si < 0 → no-skin (morph/node) clips
                     var ent = SkinnedCharacterRegistry.GetOrCreateFresh(KeyFor(si));
                     ent.BoneCount = ex.BoneCount;
+                    ent.RestBones = ex.HasSkin ? ex.RestBoneMatrices : null;   // drawn when no clip moves it (quantized skins)
+                    ent.Nodes = ex.Nodes; ent.BoneInfoMap = ex.BoneInfoMap;   // each copy's own animator is made from these (E1)
                     ent.Animator  = ex.HasAnimations
                         ? new CGltfAnimator(ex.Animations[0], ex.Nodes, ex.BoneCount, ex.BoneInfoMap)
                         : null;
+                    ent.SetClips(ex.Animations);       // every clip kept, the first playing (G6 A0)
                     var nim = new Dictionary<string, int>();
                     foreach (var rn in ex.Nodes)
                         if (!string.IsNullOrEmpty(rn.NodeName)) nim.TryAdd(rn.NodeName!, rn.NodeIndex);
@@ -495,11 +606,14 @@ namespace GameEditor.Framework.Renderer.Server.Assets
                     {
                         cgltf_primitive* prim = &node->mesh->primitives[pi];
                         if (prim->type != cgltf_primitive_type.cgltf_primitive_type_triangles) continue;
-                        if (!BuildSkinnedPrimitive(prim, out SkinnedVertex[] sverts, out uint[] sidx, out Aabb sbounds)) continue;
+                        if (!BuildSkinnedPrimitive(prim, entry.RestBones, out SkinnedVertex[] sverts, out uint[] sidx, out Aabb sbounds, out float lodScale)) continue;
 
                         int primIndex = runningPrims[skinIdx]++;
                         totalPrims++;
-                        var skinnedMesh = SkinnedMesh.Create(sverts, sidx, in sbounds, $"{nodeName}_p{pi}");
+                        var lods = ReadLods(prim, sverts.Length);
+                        if (lods != null && lodScale != 1f)
+                            for (int k = 0; k < lods.Errors.Length; k++) lods.Errors[k] *= lodScale;   // file units -> the bounds' (rest pose)
+                        var skinnedMesh = SkinnedMesh.Create(sverts, sidx, in sbounds, $"{nodeName}_p{pi}", lods);
 
                         // Morph targets: build the immutable displacement texture once; record the node
                         // index + static weights for per-frame weight resolution at draw time.
@@ -530,6 +644,10 @@ namespace GameEditor.Framework.Renderer.Server.Assets
                             Visible         = true,
                             ReceivesShadows = true,
                             CastsShadows    = true,
+                            Clip            = "",          // the first clip, as made, round and round (G6 A0)
+                            Speed           = 1f,
+                            Playing         = true,
+                            Loop            = true,
                         });
                     }
                 }
@@ -539,9 +657,9 @@ namespace GameEditor.Framework.Renderer.Server.Assets
             }
 
             // ── Nodes ────────────────────────────────────────────────────────────────────────
-            private void ImportNode(
+            private Entity ImportNode(
                 cgltf_node* node, Entity parent,
-                Dictionary<IntPtr, string[]> primKeysByMesh, Dictionary<IntPtr, string[]> primMatsByMesh)
+                Dictionary<IntPtr, string[]> primKeysByMesh, Dictionary<IntPtr, string[]> primMatsByMesh, bool underTurned = false)
             {
                 Vector3    pos   = Vector3.Zero;
                 Quaternion rot   = Quaternion.Identity;
@@ -562,6 +680,12 @@ namespace GameEditor.Framework.Renderer.Server.Assets
                     if (node->has_rotation    != 0) rot   = new Quaternion(node->rotation[0], node->rotation[1], node->rotation[2], node->rotation[3]);
                     if (node->has_scale       != 0) scale = new Vector3(node->scale[0], node->scale[1], node->scale[2]);
                 }
+
+                // A light or a camera looks down its node's -Z, the engine's down their entity's +Z: the entity is turned
+                // half a turn about its Y, and what stands under it is placed so that it stays where the file has it.
+                bool turned = node->light != null || node->camera != null;
+                if (underTurned) GltfSceneParts.UnderTurned(ref pos, ref rot);
+                if (turned) rot = GltfSceneParts.Turned(rot);
 
                 string name = PtrToStr(node->name) ?? "Node";
                 Entity entity = _world.CreateEntity(name);
@@ -595,8 +719,69 @@ namespace GameEditor.Framework.Renderer.Server.Assets
                     }
                 }
 
-                for (int c = 0; c < (int)node->children_count; c++)
-                    ImportNode(node->children[c], entity, primKeysByMesh, primMatsByMesh);
+                if (node->light != null)
+                {
+                    cgltf_light* light = node->light;
+                    int kind = light->type == cgltf_light_type.cgltf_light_type_directional ? 0
+                             : light->type == cgltf_light_type.cgltf_light_type_point ? 1 : 2;
+                    _world.AddComponent(entity, GltfSceneParts.Light(kind, new Vector3(light->color[0], light->color[1], light->color[2]),
+                        light->intensity, light->range, light->spot_inner_cone_angle, light->spot_outer_cone_angle));
+                }
+                if (node->camera != null)
+                {
+                    cgltf_camera* camera = node->camera;
+                    if (camera->type == cgltf_camera_type.cgltf_camera_type_orthographic)
+                        _world.AddComponent(entity, GltfSceneParts.Camera(true, camera->data.orthographic.ymag, camera->data.orthographic.znear, camera->data.orthographic.zfar));
+                    else if (camera->type == cgltf_camera_type.cgltf_camera_type_perspective)
+                        _world.AddComponent(entity, GltfSceneParts.Camera(false, camera->data.perspective.yfov, camera->data.perspective.znear,
+                            camera->data.perspective.has_zfar != 0 ? camera->data.perspective.zfar : 0f));
+                }
+
+                var children = new List<IntPtr>((int)node->children_count);
+                for (int c = 0; c < (int)node->children_count; c++) children.Add((IntPtr)node->children[c]);
+                ImportNodes(children, entity, primKeysByMesh, primMatsByMesh, turned);
+                return entity;
+            }
+
+            // Phase H E6: sibling nodes named <Name>_LOD0, <Name>_LOD1, ... (one mesh each, as Blender exports them, at one
+            // place) become ONE entity, <Name>, made from _LOD0, with a LodGroup whose further levels draw the others' meshes
+            // (coverage 0.12, 0.04, 0.013, ... - a third each step; below the last it is not drawn). Other nodes as before.
+            private static readonly System.Text.RegularExpressions.Regex LodName = new(@"^(.*)_LOD(\d+)$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+            private void ImportNodes(List<IntPtr> nodes, Entity parent, Dictionary<IntPtr, string[]> primKeysByMesh, Dictionary<IntPtr, string[]> primMatsByMesh, bool underTurned)
+            {
+                var groups = new Dictionary<string, SortedDictionary<int, IntPtr>>(StringComparer.Ordinal);
+                foreach (var p in nodes)
+                {
+                    cgltf_node* n = (cgltf_node*)p;
+                    var m = LodName.Match(PtrToStr(n->name) ?? "");
+                    if (!m.Success || n->mesh == null || !primKeysByMesh.TryGetValue((IntPtr)n->mesh, out var keys) || keys.Length != 1) continue;
+                    if (!groups.TryGetValue(m.Groups[1].Value, out var g)) groups[m.Groups[1].Value] = g = new SortedDictionary<int, IntPtr>();
+                    g[int.Parse(m.Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture)] = p;
+                }
+                var grouped = new HashSet<IntPtr>();
+                foreach (var (_, g) in groups)
+                    if (g.Count > 1 && g.ContainsKey(0)) foreach (var p in g.Values) grouped.Add(p);
+                foreach (var p in nodes)
+                {
+                    cgltf_node* n = (cgltf_node*)p;
+                    if (!grouped.Contains(p)) { ImportNode(n, parent, primKeysByMesh, primMatsByMesh, underTurned); continue; }
+                    var m = LodName.Match(PtrToStr(n->name) ?? "");
+                    var g = groups[m.Groups[1].Value];
+                    if (g[0] != p) continue;                               // made once, from _LOD0
+                    Entity e = ImportNode(n, parent, primKeysByMesh, primMatsByMesh, underTurned);
+                    if (_world.TryGetComponent<NameTag>(e, out var tag)) { tag.Name = m.Groups[1].Value; _world.AddComponent(e, tag); }
+                    var levels = new List<LodLevel>();
+                    float coverage = 0.12f;
+                    foreach (var (_, lp) in g)
+                    {
+                        cgltf_node* ln = (cgltf_node*)lp;
+                        string mesh = ln == n ? "" : primKeysByMesh[(IntPtr)ln->mesh][0];
+                        levels.Add(new LodLevel(coverage, coverage * 0.1f, mesh));
+                        coverage /= 3f;
+                    }
+                    _world.AddComponent(e, new LodGroup(levels.ToArray()));
+                }
             }
 
             private void AddMeshRenderer(Entity e, string meshKey, string matKey)
@@ -854,6 +1039,45 @@ namespace GameEditor.Framework.Renderer.Server.Assets
             }
 
             // ── Primitives ─────────────────────────────────────────────────────────────────
+            /// <summary>
+            /// A primitive's index LODs, from its extras:
+            /// <c>"lods": [{"indices": accessor, "error": model units}, …]</c> - each level an index list over the primitive's own
+            /// vertices. Null when it has none, or when one is not as it should be (a level is then never drawn wrongly).
+            /// </summary>
+            private MeshLods? ReadLods(cgltf_primitive* prim, int vertexCount)
+            {
+                nuint size = 0;
+                if (cgltf_copy_extras_json(*_data, prim->extras, IntPtr.Zero, ref size) != cgltf_result.cgltf_result_success || size <= 2) return null;
+                var buf = new byte[(int)size];
+                fixed (byte* b = buf)
+                    if (cgltf_copy_extras_json(*_data, prim->extras, (IntPtr)b, ref size) != cgltf_result.cgltf_result_success) return null;
+                int len = Array.IndexOf(buf, (byte)0); if (len < 0) len = buf.Length;
+                try
+                {
+                    using var doc = System.Text.Json.JsonDocument.Parse(buf.AsMemory(0, len));
+                    if (doc.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object
+                        || !doc.RootElement.TryGetProperty("lods", out var lods) || lods.ValueKind != System.Text.Json.JsonValueKind.Array) return null;
+                    var levels = new List<uint[]>(); var errors = new List<float>();
+                    foreach (var l in lods.EnumerateArray())
+                    {
+                        if (!l.TryGetProperty("indices", out var ai) || !ai.TryGetInt32(out int acc) || acc < 0 || acc >= (int)_data->accessors_count) return null;
+                        cgltf_accessor* a = &_data->accessors[acc];
+                        int n = (int)a->count;
+                        if (n == 0 || n % 3 != 0) return null;
+                        var idx = new uint[n];
+                        for (int i = 0; i < n; i++)
+                        {
+                            idx[i] = (uint)cgltf_accessor_read_index(*a, (nuint)i);
+                            if (idx[i] >= (uint)vertexCount) return null;
+                        }
+                        levels.Add(idx);
+                        errors.Add(l.TryGetProperty("error", out var e) && e.TryGetSingle(out float ev) ? ev : 0f);
+                    }
+                    return levels.Count == 0 ? null : new MeshLods { Indices = levels.ToArray(), Errors = errors.ToArray() };
+                }
+                catch (System.Text.Json.JsonException) { return null; }
+            }
+
             private bool BuildPrimitive(cgltf_primitive* prim, out ObjVertex[] vertices, out uint[] indices, out Aabb bounds)
             {
                 vertices = Array.Empty<ObjVertex>();
@@ -929,11 +1153,15 @@ namespace GameEditor.Framework.Renderer.Server.Assets
 
             // Skinned variant of BuildPrimitive: also reads JOINTS_0 + WEIGHTS_0 into an 80 B
             // SkinnedVertex (joint indices are unpacked as floats — the shader casts them back).
-            private bool BuildSkinnedPrimitive(cgltf_primitive* prim, out SkinnedVertex[] vertices, out uint[] indices, out Aabb bounds)
+            // The bounds are where the vertices are drawn in the rest pose (restBones, when skinned), not the file's raw positions:
+            // a KHR_mesh_quantization file's are in quantized units, which only its skin turns into the model's space.
+            // lodScale: the rest pose's size over the file's (its LOD errors are in the file's units).
+            private bool BuildSkinnedPrimitive(cgltf_primitive* prim, Matrix4x4[]? restBones, out SkinnedVertex[] vertices, out uint[] indices, out Aabb bounds, out float lodScale)
             {
                 vertices = Array.Empty<SkinnedVertex>();
                 indices  = Array.Empty<uint>();
                 bounds   = default;
+                lodScale = 1f;
 
                 cgltf_accessor* posAcc = null, normAcc = null, tanAcc = null, tc0Acc = null, tc1Acc = null, jntAcc = null, wgtAcc = null;
                 for (int ai = 0; ai < (int)prim->attributes_count; ai++)
@@ -1004,6 +1232,30 @@ namespace GameEditor.Framework.Renderer.Server.Assets
 
                 indices = idx;
                 bounds  = new Aabb(bmin, bmax);
+                if (restBones != null && restBones.Length > 0 && jntData.Length > 0 && wgtData.Length > 0)
+                {
+                    // As the shader skins: the weighted bone matrices (a vertex with no weight is drawn where it is).
+                    var rmin = new Vector3(float.MaxValue);
+                    var rmax = new Vector3(float.MinValue);
+                    for (int i = 0; i < vc; i++)
+                    {
+                        var p = vertices[i].Position;
+                        Vector3 q = Vector3.Zero; float wsum = 0f;
+                        for (int k = 0; k < 4; k++)
+                        {
+                            float w = wgtData[i * 4 + k];
+                            int j = (int)jntData[i * 4 + k];
+                            if (w == 0f || j < 0 || j >= restBones.Length) continue;
+                            q += Vector3.Transform(p, restBones[j]) * w; wsum += w;
+                        }
+                        if (wsum == 0f) q = p;
+                        rmin = Vector3.Min(rmin, q);
+                        rmax = Vector3.Max(rmax, q);
+                    }
+                    float fileSize = (bmax - bmin).Length(), restSize = (rmax - rmin).Length();
+                    if (fileSize > 0f && restSize > 0f) lodScale = restSize / fileSize;
+                    bounds = new Aabb(rmin, rmax);
+                }
                 return true;
             }
 

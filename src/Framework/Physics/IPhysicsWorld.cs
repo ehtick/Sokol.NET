@@ -1,3 +1,4 @@
+using System;
 using System.Numerics;
 using System.Collections.Generic;
 
@@ -151,6 +152,12 @@ namespace GameEditor.Framework.Physics
         public bool IsKinematic;
         public ushort Layer;
         public ushort LayerMask;
+        /// <summary>The highest step walked up without a jump, metres (Virtual mode; 0 = none).</summary>
+        public float StepUp;
+        /// <summary>How far down it keeps to the floor, metres (Virtual mode; 0 = never).</summary>
+        public float StickToFloor;
+        /// <summary>Capsule height while crouched, metres (Virtual mode; 0 = it does not crouch).</summary>
+        public float CrouchHeight;
     }
 
     /// <summary>Opaque handle to a physics constraint.</summary>
@@ -219,6 +226,12 @@ namespace GameEditor.Framework.Physics
     {
         void Initialize(Vector3 gravity);
         void Step(float deltaTime);
+
+        /// <summary>
+        /// Called before each fixed step of the world, with the step's length: forces a system adds here act on that
+        /// step (a force added once a frame would act only on the first of the frame's steps).
+        /// </summary>
+        Action<float>? BeforeStep { get; set; }
         void Shutdown();
 
         PhysicsBodyHandle CreateBody(BodyDesc desc);
@@ -243,6 +256,10 @@ namespace GameEditor.Framework.Physics
         bool Raycast(Vector3 origin, Vector3 direction, float maxDistance, out RaycastHit hit);
         int OverlapSphere(Vector3 center, float radius, List<PhysicsBodyHandle> results, int maxResults = 64);
         int OverlapBox(Vector3 center, Vector3 halfExtents, Quaternion rotation, List<PhysicsBodyHandle> results, int maxResults = 64);
+        /// <summary>One sphere cast: a sphere of <paramref name="radius"/> moved from <paramref name="start"/> by <paramref name="delta"/>;
+        /// the fraction of the way before it first touches a body (1: nothing met). Sensors are never met; with
+        /// <paramref name="staticOnly"/> only static bodies are (Phase H E3: the camera's boom).</summary>
+        float CastSphere(Vector3 start, Vector3 delta, float radius, bool staticOnly);
 
         ConstraintHandle CreateConstraint(ConstraintDesc desc);
         void             DestroyConstraint(ConstraintHandle handle);
@@ -260,6 +277,13 @@ namespace GameEditor.Framework.Physics
         Quaternion      GetCharacterRotation(CharacterHandle handle);
         void            SetCharacterPosition(CharacterHandle handle, Vector3 position);
         bool            IsCharacterGrounded(CharacterHandle handle);
+        /// <summary>Crouches (the shorter capsule) or stands. False when it cannot: no crouch height, or no room above to
+        /// stand - it stays crouched. Virtual mode only (Phase H E2).</summary>
+        bool            SetCharacterCrouched(CharacterHandle handle, bool crouched);
+        bool            IsCharacterCrouched(CharacterHandle handle);
+        /// <summary>Held: it neither moves by itself nor falls - a scripted move (a vault) places it. Let go: it moves again,
+        /// at rest. Virtual mode only (Phase H E2).</summary>
+        void            SetCharacterHeld(CharacterHandle handle, bool held);
         Vector3         GetCharacterGroundNormal(CharacterHandle handle);
 
         // ── Vehicle controllers ──────────────────────────────────────────────
@@ -274,6 +298,11 @@ namespace GameEditor.Framework.Physics
         /// <paramref name="handBrake"/>: [0, 1]   — hand brake (rear wheels).
         /// </summary>
         void            SetVehicleInput(VehicleHandle handle, float steer, float throttle, float brake, float handBrake);
+        /// <summary>A wheeled vehicle's drive now: its speed along its forward (m/s, negative backward), its engine's
+        /// revolutions a minute, its gear (negative reverse, 0 neutral). False for a tracked vehicle or no such handle.</summary>
+        bool            GetVehicleDrive(VehicleHandle handle, out float speed, out float rpm, out int gear);
+        /// <summary>A manual gearbox's gear (ManualGears): -1 reverse, 0 neutral, 1 up; the clutch fully engaged.</summary>
+        void            SetVehicleGear(VehicleHandle handle, int gear);
         /// <summary>Returns true when the specified wheel is in contact with the ground.</summary>
         bool            IsWheelOnGround(VehicleHandle handle, int wheelIndex);
         /// <summary>Returns the spin speed of the specified wheel in rad/s.</summary>
@@ -311,6 +340,7 @@ namespace GameEditor.Framework.Physics
         public float   MaxSteerAngle;
         public float   MaxHandBrakeTorque;
         public bool    IsDriven;
+        public float   MaxBrakeTorque;
     }
 
     /// <summary>Vehicle creation parameters for <see cref="IPhysicsWorld.CreateVehicle"/>.</summary>
@@ -320,12 +350,16 @@ namespace GameEditor.Framework.Physics
         public Vector3    Position;
         public Quaternion Rotation;
         public Vector3    ChassisHalfExtent;
+        public Vector3    ChassisCenter;
         public float      Mass;
         public float      COMOffsetY;
         public float      MaxEngineTorque;
         public float      ClutchStrength;
         public float      MaxRollAngle;
         public float      Friction;
+        public float      MinRPM, MaxRPM, ReverseRatio, ShiftUpRPM, ShiftDownRPM, DifferentialRatio, LimitedSlipRatio, AntiRollStiffness;
+        public float[]?   GearRatios;
+        public bool       ManualGears;
         public VehicleWheelDesc[] Wheels;
         public ushort     Layer;
         public ushort     LayerMask;

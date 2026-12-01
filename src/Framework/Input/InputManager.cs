@@ -8,7 +8,7 @@ namespace GameEditor.Framework.Input
 {
     // ── Touch ─────────────────────────────────────────────────────────────────
 
-    /// <summary>Lifecycle phase of a touch point (matches Unity's TouchPhase).</summary>
+    /// <summary>Lifecycle phase of a touch point (began, moved, stationary, ended, cancelled).</summary>
     public enum TouchPhase { Began, Moved, Stationary, Ended, Cancelled }
 
     /// <summary>Data for a single active touch point.</summary>
@@ -73,7 +73,7 @@ namespace GameEditor.Framework.Input
     ///   • Keyboard  — GetKey / GetKeyDown / GetKeyUp by <see cref="Key"/>
     ///   • Mouse     — position, delta, scroll, three buttons
     ///   • Touch     — up to 8 simultaneous fingers via GetTouch / TouchCount
-    ///   • Named axes / buttons — Unity-compatible "Horizontal", "Vertical", "Jump", …
+    ///   • Named axes / buttons — the familiar "Horizontal", "Vertical", "Jump", …
     ///   • Virtual injection — SetVirtualKey / SetVirtualAxis for on-screen joysticks and
     ///                         gamepad-to-key mapping on mobile
     ///   • Gamepad   — injectable GamepadState (platform-bridge fills it each frame)
@@ -81,6 +81,11 @@ namespace GameEditor.Framework.Input
     /// ── Host-app wiring ────────────────────────────────────────────────────
     ///   Frame()  → call <see cref="BeginFrame"/> at the very beginning
     ///   Event()  → call <see cref="ProcessEvent"/> for every sapp_event
+    ///
+    /// sokol_app delivers events between frame callbacks. They are kept until the next
+    /// <see cref="BeginFrame"/> and applied there, so what an event sets for one frame only
+    /// (GetKeyDown / GetKeyUp, mouse-button down / up, mouse and scroll deltas, a touch's
+    /// Began / Moved / Ended phase) is what the scripts of that frame read.
     /// </summary>
     public static unsafe class InputManager
     {
@@ -98,6 +103,17 @@ namespace GameEditor.Framework.Input
         private static readonly bool[] _vHeld             = new bool[KeySlots];
         private static readonly bool[] _vPressed          = new bool[KeySlots];
         private static readonly bool[] _vReleased         = new bool[KeySlots];
+        // Virtual transitions since the last BeginFrame; they become _vPressed / _vReleased for the next frame.
+        private static readonly bool[] _vPressedNext      = new bool[KeySlots];
+        private static readonly bool[] _vReleasedNext     = new bool[KeySlots];
+
+        // Events received since the last BeginFrame, applied by it.
+        private static readonly List<sapp_event> _pendingEvents = new();
+
+        // Where the game is drawn inside the window (SetPointerViewport).
+        private static Vector2 _pointerOrigin;
+        private static float   _pointerScale = 1f;
+        private static Vector2 _screenSize;         // (0, 0): the window's own
 
         // ── Mouse state ───────────────────────────────────────────────────────
 
@@ -117,7 +133,7 @@ namespace GameEditor.Framework.Input
         /// <summary>Mouse movement delta accumulated this frame.</summary>
         public static Vector2 MouseDelta    => _cbMouseDelta    != null ? _cbMouseDelta()    : _mouseDelta;
 
-        /// <summary>Vertical scroll delta this frame (positive = up, matches Unity).</summary>
+        /// <summary>Vertical scroll delta this frame (positive = up).</summary>
         public static float   ScrollDelta   => _cbScrollDelta   != null ? _cbScrollDelta()   : _scrollDelta;
 
         /// <summary>Horizontal scroll delta this frame.</summary>
@@ -131,10 +147,27 @@ namespace GameEditor.Framework.Input
         /// <summary>Number of currently active touch points.</summary>
         public static int TouchCount { get; private set; }
 
+        /// <summary>The game runs where a touch screen is how it is played: on an Android or an iOS device.</summary>
+        public static bool TouchScreen =>
+#if __ANDROID__ || __IOS__
+            true;
+#else
+            false;
+#endif
+
+        /// <summary>
+        /// On an Android phone the Back key ends the app. Set to true, it is a press of Escape for the game's
+        /// scripts instead (GetKeyDown(Key.Escape), GetButtonDown("Cancel")) — a pause screen, a way back to the
+        /// title — and the app goes on. Nothing changes elsewhere: a window's close button still closes it.
+        /// </summary>
+        public static bool BackIsEscape { get; set; }
+        private static int _backFrames;
+
         // ── Named-axis virtual overrides ──────────────────────────────────────
 
         private static readonly Dictionary<string, float> _axisOverride   = new(StringComparer.Ordinal);
         private static readonly Dictionary<string, bool>  _buttonOverride = new(StringComparer.Ordinal);
+        private static readonly HashSet<string> _buttonOverrideBefore = new(StringComparer.Ordinal);   // held by an override last frame
 
         // ── Gamepad ───────────────────────────────────────────────────────────
 
@@ -146,16 +179,22 @@ namespace GameEditor.Framework.Input
 
         /// <summary>
         /// Call once at the very start of each frame callback (before scripts run).
-        /// Clears per-frame pressed/released states so GetKeyDown/GetKeyUp are single-frame.
-        /// Also retires finished touches and clears per-frame mouse and scroll deltas.
+        /// Clears the previous frame's pressed/released states, deltas and finished touches, then applies
+        /// the events received since the last call: GetKeyDown/GetKeyUp are true for exactly this frame.
         /// </summary>
         public static void BeginFrame()
         {
-            // Clear per-frame key flash arrays
+            ReadTilt();
+            // A Back key that was made an Escape press: let go in the frame after the one that saw it.
+            if (_backFrames > 0 && --_backFrames == 0) SetVirtualKey(Key.Escape, false);
+
+            // Clear per-frame key flash arrays; virtual transitions since the last frame take their turn
             Array.Clear(_pressedThisFrame,  0, KeySlots);
             Array.Clear(_releasedThisFrame, 0, KeySlots);
-            Array.Clear(_vPressed,          0, KeySlots);
-            Array.Clear(_vReleased,         0, KeySlots);
+            Array.Copy(_vPressedNext,  _vPressed,  KeySlots);
+            Array.Copy(_vReleasedNext, _vReleased, KeySlots);
+            Array.Clear(_vPressedNext,  0, KeySlots);
+            Array.Clear(_vReleasedNext, 0, KeySlots);
 
             // Clear per-frame mouse flash arrays
             Array.Clear(_mousePressed,  0, 3);
@@ -192,7 +231,17 @@ namespace GameEditor.Framework.Input
 
             // Clear single-frame axis / button overrides
             _axisOverride.Clear();
+            _buttonOverrideBefore.Clear();
+            foreach (var pair in _buttonOverride) if (pair.Value) _buttonOverrideBefore.Add(pair.Key);
             _buttonOverride.Clear();
+
+            // This frame's events
+            for (int i = 0; i < _pendingEvents.Count; i++)
+            {
+                sapp_event e = _pendingEvents[i];
+                ApplyEvent(&e);
+            }
+            _pendingEvents.Clear();
         }
 
         // ─────────────────────────────────────────────────────────────────────
@@ -201,8 +250,60 @@ namespace GameEditor.Framework.Input
 
         /// <summary>
         /// Feed a raw Sokol event. Call from the host app's Event() callback.
+        /// The event takes effect at the next <see cref="BeginFrame"/>.
         /// </summary>
         public static void ProcessEvent(sapp_event* e)
+        {
+#if __ANDROID__
+            // Android's Back key arrives as a request to quit, which can be refused only here, while it is handled.
+            if (e->type == sapp_event_type.SAPP_EVENTTYPE_QUIT_REQUESTED && BackIsEscape)
+            {
+                sapp_cancel_quit();
+                PressBack();
+                return;
+            }
+#endif
+            switch (e->type)
+            {
+                case sapp_event_type.SAPP_EVENTTYPE_KEY_DOWN:
+                case sapp_event_type.SAPP_EVENTTYPE_KEY_UP:
+                case sapp_event_type.SAPP_EVENTTYPE_MOUSE_DOWN:
+                case sapp_event_type.SAPP_EVENTTYPE_MOUSE_UP:
+                case sapp_event_type.SAPP_EVENTTYPE_MOUSE_MOVE:
+                case sapp_event_type.SAPP_EVENTTYPE_MOUSE_SCROLL:
+                case sapp_event_type.SAPP_EVENTTYPE_TOUCHES_BEGAN:
+                case sapp_event_type.SAPP_EVENTTYPE_TOUCHES_MOVED:
+                case sapp_event_type.SAPP_EVENTTYPE_TOUCHES_ENDED:
+                case sapp_event_type.SAPP_EVENTTYPE_TOUCHES_CANCELLED:
+                    _pendingEvents.Add(*e);
+                    break;
+            }
+        }
+
+        /// <summary>
+        /// For a host that shows the game in a part of its window (the editor's Game view): the window pixel
+        /// where the game's picture starts and the game pixels per window pixel. Mouse and touch positions
+        /// are then reported in the game's own pixels, as in the game running alone. Default: 0, 0, 1.
+        /// </summary>
+        public static void SetPointerViewport(float originX, float originY, float scale = 1f)
+        {
+            _pointerOrigin = new Vector2(originX, originY);
+            _pointerScale  = scale;
+        }
+
+        private static Vector2 ToGame(float x, float y) => (new Vector2(x, y) - _pointerOrigin) * _pointerScale;
+
+        /// <summary>
+        /// The size of the game's picture, in the pixels <see cref="MousePosition"/> and a touch's position are
+        /// given in: the window's, or what a host that shows the game in a part of its window said
+        /// (<see cref="SetScreenSize"/>).
+        /// </summary>
+        public static Vector2 ScreenSize => _screenSize.X > 0f && _screenSize.Y > 0f ? _screenSize : new Vector2(sapp_width(), sapp_height());
+
+        /// <summary>For a host that shows the game in a part of its window: the picture's size. (0, 0): the window's own again.</summary>
+        public static void SetScreenSize(float width, float height) => _screenSize = new Vector2(width, height);
+
+        private static void ApplyEvent(sapp_event* e)
         {
             switch (e->type)
             {
@@ -229,9 +330,13 @@ namespace GameEditor.Framework.Input
                     break;
                 }
 
+                // A press and a release are where the pointer is then (sokol says so with each): with no move before
+                // them - a tap on a touch screen's browser, the first click into the window - the last move's place
+                // would be wrong. No delta: the pointer did not move through the space between.
                 case sapp_event_type.SAPP_EVENTTYPE_MOUSE_DOWN:
                 {
                     int b = (int)e->mouse_button;
+                    _mousePosition = ToGame(e->mouse_x, e->mouse_y);
                     if ((uint)b < 3) { _mousePressed[b] = true; _mouseHeld[b] = true; }
                     break;
                 }
@@ -239,13 +344,14 @@ namespace GameEditor.Framework.Input
                 case sapp_event_type.SAPP_EVENTTYPE_MOUSE_UP:
                 {
                     int b = (int)e->mouse_button;
+                    _mousePosition = ToGame(e->mouse_x, e->mouse_y);
                     if ((uint)b < 3) { _mouseReleased[b] = true; _mouseHeld[b] = false; }
                     break;
                 }
 
                 case sapp_event_type.SAPP_EVENTTYPE_MOUSE_MOVE:
-                    _mousePosition = new Vector2(e->mouse_x, e->mouse_y);
-                    _mouseDelta   += new Vector2(e->mouse_dx, e->mouse_dy);
+                    _mousePosition = ToGame(e->mouse_x, e->mouse_y);
+                    _mouseDelta   += new Vector2(e->mouse_dx, e->mouse_dy) * _pointerScale;
                     break;
 
                 case sapp_event_type.SAPP_EVENTTYPE_MOUSE_SCROLL:
@@ -277,9 +383,17 @@ namespace GameEditor.Framework.Input
             {
                 ref sapp_touchpoint tp = ref e->touches[i];
                 int    id     = (int)tp.identifier;
-                Vector2 pos   = new Vector2(tp.pos_x, tp.pos_y);
+                Vector2 pos   = ToGame(tp.pos_x, tp.pos_y);
 
                 int slot = FindTouchSlot(id);
+
+                // An event lists every finger on the screen; only those marked changed began, moved or ended. The others
+                // keep their phase (a second finger lifted does not end the first).
+                if (!tp.changed)
+                {
+                    if (slot >= 0) _touches[slot] = _touches[slot] with { Position = pos };
+                    continue;
+                }
 
                 if (slot < 0)
                 {
@@ -332,7 +446,7 @@ namespace GameEditor.Framework.Input
         // ─────────────────────────────────────────────────────────────────────
 
         /// <summary>
-        /// True while the key is held down (equivalent to Unity's <c>Input.GetKey</c>).
+        /// True while the key is held down (the usual GetKey).
         /// </summary>
         public static bool GetKey(Key key)
         {
@@ -342,8 +456,8 @@ namespace GameEditor.Framework.Input
         }
 
         /// <summary>
-        /// True only during the first frame the key is pressed (equivalent to Unity's
-        /// <c>Input.GetKeyDown</c>).
+        /// True only during the first frame the key is pressed (the usual
+        /// GetKeyDown).
         /// </summary>
         public static bool GetKeyDown(Key key)
         {
@@ -353,8 +467,8 @@ namespace GameEditor.Framework.Input
         }
 
         /// <summary>
-        /// True only during the frame the key is released (equivalent to Unity's
-        /// <c>Input.GetKeyUp</c>).
+        /// True only during the frame the key is released (the usual
+        /// GetKeyUp).
         /// </summary>
         public static bool GetKeyUp(Key key)
         {
@@ -380,7 +494,7 @@ namespace GameEditor.Framework.Input
             => _cbGetMouseButtonUp != null ? _cbGetMouseButtonUp(button) : (uint)button < 3 && _mouseReleased[button];
 
         // ─────────────────────────────────────────────────────────────────────
-        // Named axes (Unity-style)
+        // Named axes
         // ─────────────────────────────────────────────────────────────────────
 
         /// <summary>
@@ -404,17 +518,80 @@ namespace GameEditor.Framework.Input
         ///
         /// Virtual override: SetVirtualAxis overrides a named axis for the current frame.
         /// </summary>
+        // ─────────────────────────────────────────────────────────────────────
+        // Tilt (docs/H5_DESIGN.md §12, step K7): one axis of the operating system's gravity vector
+        // (ext/sokol_sensors.h), a dead zone and a clamp - nothing else (no filtering, no averaging).
+        // ─────────────────────────────────────────────────────────────────────
+
+        private static bool _tiltOn, _tiltSensor;
+
+        /// <summary>
+        /// Tilt steering, a setting the player switches (off by default): while on, the phone's tilt - the screen's
+        /// right side down steers right - is <see cref="Tilt"/>, and GetAxis("Horizontal") takes it when no key, stick or
+        /// held button steers. Turning it on starts the sensor, off stops it (the battery). A device with none: Tilt stays 0.
+        /// </summary>
+        public static bool TiltEnabled
+        {
+            get => _tiltOn;
+            set
+            {
+                if (value == _tiltOn) return;
+                _tiltOn = value;
+                // A stand-in (TiltOverride: a check, an editor) needs no sensor.
+                if (value) _tiltSensor = TiltOverride == null && SSens.ssens_start();
+                else { if (_tiltSensor) SSens.ssens_stop(); _tiltSensor = false; Tilt = 0f; }
+            }
+        }
+
+        /// <summary>True when the device has a gravity sensor that was started (TiltEnabled on a phone).</summary>
+        public static bool TiltAvailable => _tiltOn && _tiltSensor;
+
+        /// <summary>How far the phone is turned for a full steer, degrees (default 30).</summary>
+        public static float TiltFullAngle { get; set; } = 30f;
+
+        /// <summary>The share of a full steer that counts as none (default 0.1): a phone held almost level steers straight.</summary>
+        public static float TiltDeadZone { get; set; } = 0.1f;
+
+        /// <summary>The steer from the tilt this frame, -1 (left) to 1 (right); 0 while tilt is off.</summary>
+        public static float Tilt { get; private set; }
+
+        /// <summary>Stands for the sensor: the gravity's x in the screen's frame (m/s²), as a check or an editor gives it; null: the sensor.</summary>
+        public static float? TiltOverride { get; set; }
+
+        /// <summary>The steer for a gravity whose x (the screen's right) is <paramref name="gravityX"/> m/s²: scaled so that
+        /// <see cref="TiltFullAngle"/> is a full steer, the dead zone taken out, clamped to -1…1.</summary>
+        public static float TiltFrom(float gravityX)
+        {
+            float full = 9.80665f * MathF.Sin(Math.Clamp(TiltFullAngle, 1f, 90f) * MathF.PI / 180f);
+            float s = Math.Clamp(gravityX / full, -1f, 1f);
+            float dz = Math.Clamp(TiltDeadZone, 0f, 0.9f);
+            float a = MathF.Abs(s);
+            return a <= dz ? 0f : MathF.Sign(s) * (a - dz) / (1f - dz);
+        }
+
+        private static unsafe void ReadTilt()
+        {
+            if (!_tiltOn) { Tilt = 0f; return; }
+            if (TiltOverride is float gx) { Tilt = TiltFrom(gx); return; }
+            if (!_tiltSensor) { Tilt = 0f; return; }
+            float* g = stackalloc float[3];
+            Tilt = SSens.ssens_gravity(ref g[0]) != 0 ? TiltFrom(g[0]) : 0f;
+        }
+
+        private static float HorizontalWithTilt(float keys) => keys != 0f || !_tiltOn ? keys : Tilt;
+
         public static float GetAxis(string name)
         {
             if (_axisOverride.TryGetValue(name, out float ov))
                 return Math.Clamp(ov, -1f, 1f);
+            if (InputMap.TryAxis(name, out float mapped)) return mapped;   // the game's own action of that name
 
             return name switch
             {
-                "Horizontal"        => Math.Clamp(
+                "Horizontal"        => HorizontalWithTilt(Math.Clamp(
                                          DigitalAxis(Key.A, Key.D, Key.LeftArrow, Key.RightArrow)
                                          + _gamepad.LeftStick.X,
-                                         -1f, 1f),
+                                         -1f, 1f)),
                 "Vertical"          => Math.Clamp(
                                          DigitalAxis(Key.S, Key.W, Key.DownArrow, Key.UpArrow)
                                          + _gamepad.LeftStick.Y,
@@ -444,6 +621,7 @@ namespace GameEditor.Framework.Input
         public static bool GetButton(string name)
         {
             if (_buttonOverride.TryGetValue(name, out bool b)) return b;
+            if (InputMap.TryButton(name, out bool mapped)) return mapped;
             return name switch
             {
                 "Fire1"  => GetKey(Key.LeftControl) || _mouseHeld[0] || _gamepad.South,
@@ -457,7 +635,11 @@ namespace GameEditor.Framework.Input
         }
 
         /// <summary>True only during the first frame the named button is pressed.</summary>
-        public static bool GetButtonDown(string name) => name switch
+        public static bool GetButtonDown(string name)
+            => (_buttonOverride.TryGetValue(name, out bool held) && held && !_buttonOverrideBefore.Contains(name))
+               || (InputMap.TryButtonDown(name, out bool down) ? down : KeyButtonDown(name));
+
+        private static bool KeyButtonDown(string name) => name switch
         {
             "Fire1"  => GetKeyDown(Key.LeftControl) || GetMouseButtonDown(0),
             "Fire2"  => GetKeyDown(Key.LeftAlt)     || GetMouseButtonDown(1),
@@ -469,7 +651,7 @@ namespace GameEditor.Framework.Input
         };
 
         /// <summary>True only during the frame the named button is released.</summary>
-        public static bool GetButtonUp(string name) => name switch
+        public static bool GetButtonUp(string name) => InputMap.TryButtonUp(name, out bool up) ? up : name switch
         {
             "Fire1"  => GetKeyUp(Key.LeftControl) || GetMouseButtonUp(0),
             "Fire2"  => GetKeyUp(Key.LeftAlt)     || GetMouseButtonUp(1),
@@ -506,15 +688,22 @@ namespace GameEditor.Framework.Input
 
         /// <summary>
         /// Inject a virtual key event (e.g. from an on-screen button or gamepad mapping).
-        /// Transitions are tracked so GetKeyDown / GetKeyUp fire for one frame on change.
+        /// GetKey follows at once; GetKeyDown / GetKeyUp fire for the one frame after the change.
         /// </summary>
+        /// <summary>The Back key as an Escape press that lasts one frame (what <see cref="BackIsEscape"/> makes of it).</summary>
+        public static void PressBack()
+        {
+            SetVirtualKey(Key.Escape, true);
+            _backFrames = 2;
+        }
+
         public static void SetVirtualKey(Key key, bool down)
         {
             int k = (int)key;
             if ((uint)k >= KeySlots) return;
 
-            if (down  && !_vHeld[k]) _vPressed[k]  = true;
-            if (!down &&  _vHeld[k]) _vReleased[k] = true;
+            if (down  && !_vHeld[k]) _vPressedNext[k]  = true;
+            if (!down &&  _vHeld[k]) _vReleasedNext[k] = true;
             _vHeld[k] = down;
         }
 

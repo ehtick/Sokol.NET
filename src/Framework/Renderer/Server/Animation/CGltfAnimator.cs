@@ -18,6 +18,9 @@ namespace GameEditor.Framework.Renderer.Server.Animation
         private Matrix4x4[] _finalBoneMatrices;
         private CGltfAnimation? _currentAnimation;
         private float _currentTime;
+        // A crossfade (G6 A6): the clip fading out, its time, and how far through the fade it is.
+        private CGltfAnimation? _fadingAnimation;
+        private float _fadingTime, _fadeTime, _fadeLength;
 
         private Dictionary<string, Matrix4x4> _nodeGlobalTransforms = new();
         private Dictionary<int, float[]> _animatedMorphWeights = new();
@@ -32,6 +35,9 @@ namespace GameEditor.Framework.Renderer.Server.Animation
         private Dictionary<string, BoneInfo>? _characterBoneInfoMap;
 
         public float PlaybackSpeed { get; set; } = 1.0f;
+
+        /// <summary>Round and round (the default); off, time stops at the clip's end and the last pose holds (G6 A0).</summary>
+        public bool Loop { get; set; } = true;
 
         /// <summary>Renderer bookkeeping: the frame this animator last advanced, so a shared
         /// animator (multiple primitives / multiple views) ticks exactly once per frame.</summary>
@@ -104,7 +110,15 @@ namespace GameEditor.Framework.Renderer.Server.Animation
             if (_currentAnimation == null) return;
 
             _currentTime += _currentAnimation.GetTicksPerSecond() * dt * PlaybackSpeed;
-            _currentTime = _currentTime % _currentAnimation.GetDuration();
+            float duration = _currentAnimation.GetDuration();
+            _currentTime = Loop ? _currentTime % duration : MathF.Min(_currentTime, duration);
+
+            if (_fadingAnimation != null)
+            {
+                _fadeTime += dt;
+                if (_fadeTime >= _fadeLength) _fadingAnimation = null;     // the fade done: one clip again, today's path
+                else { UpdateFade(dt); return; }
+            }
 
             // Batch-update all bones
             foreach (var bone in _currentAnimation.GetBones())
@@ -142,6 +156,129 @@ namespace GameEditor.Framework.Renderer.Server.Animation
         {
             _currentAnimation = animation;
             _currentTime = 0f;
+            _fadingAnimation = null;
+        }
+
+        /// <summary>
+        /// Fades <paramref name="animation"/> in over <paramref name="seconds"/> while the clip that plays fades out (from
+        /// its time now, going on): each bone's local translation / rotation / scale blended, never a jump. 0 seconds, or
+        /// nothing playing: <see cref="PlayAnimation"/>.
+        /// </summary>
+        public void CrossFade(CGltfAnimation animation, float seconds)
+        {
+            if (seconds <= 0f || _currentAnimation == null || ReferenceEquals(animation, _currentAnimation)) { PlayAnimation(animation); return; }
+            _fadingAnimation = _currentAnimation;
+            _fadingTime = _currentTime;
+            _currentAnimation = animation;
+            _currentTime = 0f;
+            _fadeTime = 0f;
+            _fadeLength = seconds;
+        }
+
+        /// <summary>How far a crossfade is, 0 → 1 (smoothstep of its time); 0 when none runs.</summary>
+        public float FadeWeight => _fadingAnimation == null ? 0f : FadeWeightAt(_fadeTime / _fadeLength);
+
+        public static float FadeWeightAt(float x)
+        {
+            x = Math.Clamp(x, 0f, 1f);
+            return x * x * (3f - 2f * x);
+        }
+
+        // A frame of a crossfade: both clips' bones at their times, blended by the fade's weight, the hierarchy composed once.
+        private void UpdateFade(float dt)
+        {
+            var fading = _fadingAnimation!;
+            _fadingTime += fading.GetTicksPerSecond() * dt * PlaybackSpeed;
+            float d = fading.GetDuration();
+            _fadingTime = d > 0f ? (Loop ? _fadingTime % d : MathF.Min(_fadingTime, d)) : 0f;
+            foreach (var bone in _currentAnimation!.GetBones()) bone.Update(_currentTime);
+            foreach (var bone in fading.GetBones()) bone.Update(_fadingTime);
+            ref CGltfNodeData rootNode = ref _currentAnimation.GetRootNode();
+            CalculateBlended(rootNode, Matrix4x4.Identity, FadeWeight);
+            ApplyAnimationToNodes();
+            UpdateMorphWeightAnimations(_currentTime);
+        }
+
+        // ── Posed from outside (G6 A7: a controller's state machine) ───────────────────────────────────────────
+        private readonly Dictionary<string, Matrix4x4> _lastLocal = new();     // each node's local matrix as last posed
+        private readonly Dictionary<string, Matrix4x4> _snapshot = new();      // the pose a transition fades out from
+
+        /// <summary>
+        /// Poses the character from outside (a controller): clip <paramref name="a"/> at <paramref name="secondsA"/>,
+        /// blended with <paramref name="b"/> at <paramref name="secondsB"/> by <paramref name="weightB"/> (a blend tree's two
+        /// neighbours; null / 0: <paramref name="a"/> alone); then, while <paramref name="fromSnapshot"/> is ≥ 0, blended
+        /// from the pose kept by the last <paramref name="takeSnapshot"/> (a transition fading out the pose as it was when it
+        /// began). Times are seconds, round and round each clip.
+        /// </summary>
+        public void Pose(CGltfAnimation a, float secondsA, CGltfAnimation? b, float secondsB, float weightB, float fromSnapshot, bool takeSnapshot)
+        {
+            if (takeSnapshot) { _snapshot.Clear(); foreach (var kv in _lastLocal) _snapshot[kv.Key] = kv.Value; }
+            _fadingAnimation = null;
+            _currentAnimation = a;
+            _currentTime = Ticks(a, secondsA);
+            foreach (var bone in a.GetBones()) bone.Update(_currentTime);
+            float tb = 0f;
+            if (b != null && weightB > 0f) { tb = Ticks(b, secondsB); foreach (var bone in b.GetBones()) bone.Update(tb); }
+            ref CGltfNodeData root = ref a.GetRootNode();
+            CalculatePosed(root, Matrix4x4.Identity, a, b != null && weightB > 0f ? b : null, weightB, fromSnapshot);
+            ApplyAnimationToNodes();
+            UpdateMorphWeightAnimations(_currentTime);
+        }
+
+        private static float Ticks(CGltfAnimation clip, float seconds)
+        {
+            float t = seconds * clip.GetTicksPerSecond(), d = clip.GetDuration();
+            if (d <= 0f) return 0f;
+            t %= d;
+            return t < 0f ? t + d : t;
+        }
+
+        private void CalculatePosed(CGltfNodeData node, Matrix4x4 parentTransform, CGltfAnimation a, CGltfAnimation? b, float wb, float fromSnapshot)
+        {
+            Matrix4x4 local = a.FindBone(node.Name)?.GetLocalTransform() ?? node.Transformation;
+            if (b != null) local = Blend(local, b.FindBone(node.Name)?.GetLocalTransform() ?? node.Transformation, wb);
+            if (fromSnapshot >= 0f) local = Blend(_snapshot.TryGetValue(node.Name, out var was) ? was : node.Transformation, local, FadeWeightAt(fromSnapshot));
+            _lastLocal[node.Name] = local;
+            Matrix4x4 globalTransformation = local * parentTransform;
+            _nodeGlobalTransforms[node.Name] = globalTransformation;
+            var boneInfoMap = _characterBoneInfoMap ?? a.GetBoneIDMap();
+            if (boneInfoMap != null && boneInfoMap.TryGetValue(node.Name, out var boneInfo))
+            {
+                int index = boneInfo.Id;
+                if (index >= 0 && index < _finalBoneMatrices.Length)
+                    _finalBoneMatrices[index] = boneInfo.Offset * globalTransformation;
+            }
+            for (int i = 0; i < node.ChildrenCount; i++)
+                CalculatePosed(node.Children[i], globalTransformation, a, b, wb, fromSnapshot);
+        }
+
+        /// <summary>Two local transforms blended: translation and scale lerped, rotation slerped, then composed (scale, rotation, translation).</summary>
+        public static Matrix4x4 Blend(in Matrix4x4 from, in Matrix4x4 to, float w)
+        {
+            if (!Matrix4x4.Decompose(from, out var s0, out var r0, out var t0) || !Matrix4x4.Decompose(to, out var s1, out var r1, out var t1))
+                return w < 0.5f ? from : to;
+            return Matrix4x4.CreateScale(Vector3.Lerp(s0, s1, w))
+                 * Matrix4x4.CreateFromQuaternion(Quaternion.Slerp(r0, r1, w))
+                 * Matrix4x4.CreateTranslation(Vector3.Lerp(t0, t1, w));
+        }
+
+        private void CalculateBlended(CGltfNodeData node, Matrix4x4 parentTransform, float w)
+        {
+            Matrix4x4 to = _currentAnimation?.FindBone(node.Name)?.GetLocalTransform() ?? node.Transformation;
+            Matrix4x4 from = _fadingAnimation?.FindBone(node.Name)?.GetLocalTransform() ?? node.Transformation;
+            Matrix4x4 globalTransformation = Blend(from, to, w) * parentTransform;
+            _nodeGlobalTransforms[node.Name] = globalTransformation;
+
+            var boneInfoMap = _characterBoneInfoMap ?? _currentAnimation?.GetBoneIDMap();
+            if (boneInfoMap != null && boneInfoMap.TryGetValue(node.Name, out var boneInfo))
+            {
+                int index = boneInfo.Id;
+                if (index >= 0 && index < _finalBoneMatrices.Length)
+                    _finalBoneMatrices[index] = boneInfo.Offset * globalTransformation;
+            }
+
+            for (int i = 0; i < node.ChildrenCount; i++)
+                CalculateBlended(node.Children[i], globalTransformation, w);
         }
 
         private void CalculateBoneTransform(CGltfNodeData node, Matrix4x4 parentTransform)

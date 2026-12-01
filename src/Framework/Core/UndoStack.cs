@@ -15,15 +15,39 @@ namespace GameEditor.Framework.Core
         private static readonly Stack<IEditorCommand> _undo = new();
         private static readonly Stack<IEditorCommand> _redo = new();
 
+        /// <summary>Raised after an <see cref="Undo"/> or a <see cref="Redo"/> was applied.</summary>
+        public static event System.Action? Applied;
+
+        /// <summary>Raised when a command was recorded (an editor's animation Record turns a scene edit into keys).</summary>
+        public static event System.Action<IEditorCommand>? Pushed;
+
+        /// <summary>
+        /// Takes <paramref name="cmd"/> off the history when it is the last one recorded (its effect stays as it is) — an
+        /// edit an animation Record turned into keys. False when it is not on top.
+        /// </summary>
+        public static bool RemoveTop(IEditorCommand cmd)
+        {
+            if (_undo.Count == 0 || !ReferenceEquals(_undo.Peek(), cmd)) return false;
+            _undo.Pop();
+            (cmd as IDiscardableCommand)?.Discard();
+            return true;
+        }
+
         public static bool CanUndo => _undo.Count > 0;
         public static bool CanRedo => _redo.Count > 0;
+
+        /// <summary>What <see cref="Undo"/> would undo, or null when there is nothing to undo.</summary>
+        public static string? UndoDescription => _undo.Count > 0 ? _undo.Peek().Description : null;
+        /// <summary>What <see cref="Redo"/> would redo, or null when there is nothing to redo.</summary>
+        public static string? RedoDescription => _redo.Count > 0 ? _redo.Peek().Description : null;
 
         /// <summary>Execute the command now and push it onto the undo stack.</summary>
         public static void Record(IEditorCommand cmd)
         {
             cmd.Execute();
             Push(cmd);
-            _redo.Clear();
+            ClearRedo();
+            Pushed?.Invoke(cmd);
         }
 
         /// <summary>
@@ -32,7 +56,8 @@ namespace GameEditor.Framework.Core
         public static void RecordAlreadyExecuted(IEditorCommand cmd)
         {
             Push(cmd);
-            _redo.Clear();
+            ClearRedo();
+            Pushed?.Invoke(cmd);
         }
 
         private static void Push(IEditorCommand cmd)
@@ -46,6 +71,7 @@ namespace GameEditor.Framework.Core
                 _undo.Clear();
                 for (int i = 0; i < tmp.Length - 1; i++)
                     _undo.Push(tmp[i]);
+                (tmp[^1] as IDiscardableCommand)?.Discard();
             }
         }
 
@@ -56,6 +82,7 @@ namespace GameEditor.Framework.Core
             cmd.Undo();
             _redo.Push(cmd);
             Logger.Info($"Undo: {cmd.Description}");
+            Applied?.Invoke();
         }
 
         public static void Redo()
@@ -65,12 +92,20 @@ namespace GameEditor.Framework.Core
             cmd.Execute();
             _undo.Push(cmd);
             Logger.Info($"Redo: {cmd.Description}");
+            Applied?.Invoke();
         }
 
         /// <summary>Discard all history — call on scene load / new scene.</summary>
         public static void Clear()
         {
+            foreach (var cmd in _undo) (cmd as IDiscardableCommand)?.Discard();
             _undo.Clear();
+            ClearRedo();
+        }
+
+        private static void ClearRedo()
+        {
+            foreach (var cmd in _redo) (cmd as IDiscardableCommand)?.Discard();
             _redo.Clear();
         }
     }

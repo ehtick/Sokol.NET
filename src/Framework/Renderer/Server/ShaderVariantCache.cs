@@ -16,6 +16,7 @@
 //   loc 8   : in_custom        float4
 
 using System;
+using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using static Sokol.SG;
@@ -32,6 +33,27 @@ using PbrSkinMorph = pbr_skinning_morphing_shader_cs_pbr_skinning_morphing.Shade
 using PbrSkinMorphCsm1 = pbr_skinning_morphing_csm1_shader_cs_pbr_skinning_morphing_csm1.Shaders;
 using PbrSkinMorphCsm4 = pbr_skinning_morphing_csm4_shader_cs_pbr_skinning_morphing_csm4.Shaders;
 using PbrTransmission = pbr_transmission_shader_cs_pbr_transmission.Shaders;
+using BlinnLow = blinn_phong_low_shader_cs_blinn_phong_low.Shaders;
+using PbrLow = pbr_low_shader_cs_pbr_low.Shaders;
+using PbrCsm1Low = pbr_csm1_low_shader_cs_pbr_csm1_low.Shaders;
+using PbrCsm4Low = pbr_csm4_low_shader_cs_pbr_csm4_low.Shaders;
+using PbrSkinningLow = pbr_skinning_low_shader_cs_pbr_skinning_low.Shaders;
+using PbrSkinningCsm1Low = pbr_skinning_csm1_low_shader_cs_pbr_skinning_csm1_low.Shaders;
+using PbrSkinningCsm4Low = pbr_skinning_csm4_low_shader_cs_pbr_skinning_csm4_low.Shaders;
+using PbrSkinMorphLow = pbr_skinning_morphing_low_shader_cs_pbr_skinning_morphing_low.Shaders;
+using PbrSkinMorphCsm1Low = pbr_skinning_morphing_csm1_low_shader_cs_pbr_skinning_morphing_csm1_low.Shaders;
+using PbrSkinMorphCsm4Low = pbr_skinning_morphing_csm4_low_shader_cs_pbr_skinning_morphing_csm4_low.Shaders;
+using PbrTransmissionLow = pbr_transmission_low_shader_cs_pbr_transmission_low.Shaders;
+using PbrC = pbr_clustered_shader_cs_pbr_clustered.Shaders;
+using PbrCsm1C = pbr_csm1_clustered_shader_cs_pbr_csm1_clustered.Shaders;
+using PbrCsm4C = pbr_csm4_clustered_shader_cs_pbr_csm4_clustered.Shaders;
+using PbrSkinningC = pbr_skinning_clustered_shader_cs_pbr_skinning_clustered.Shaders;
+using PbrSkinningCsm1C = pbr_skinning_csm1_clustered_shader_cs_pbr_skinning_csm1_clustered.Shaders;
+using PbrSkinningCsm4C = pbr_skinning_csm4_clustered_shader_cs_pbr_skinning_csm4_clustered.Shaders;
+using PbrSkinMorphC = pbr_skinning_morphing_clustered_shader_cs_pbr_skinning_morphing_clustered.Shaders;
+using PbrSkinMorphCsm1C = pbr_skinning_morphing_csm1_clustered_shader_cs_pbr_skinning_morphing_csm1_clustered.Shaders;
+using PbrSkinMorphCsm4C = pbr_skinning_morphing_csm4_clustered_shader_cs_pbr_skinning_morphing_csm4_clustered.Shaders;
+using PbrTransmissionC = pbr_transmission_clustered_shader_cs_pbr_transmission_clustered.Shaders;
 using GameEditor.Framework.Core;
 using GameEditor.Framework.Renderer.Server.Materials;
 
@@ -44,250 +66,411 @@ namespace GameEditor.Framework.Renderer.Server
         AlphaBlend   = 1 << 0,
         DoubleSided  = 1 << 1,
         OffscreenRt  = 1 << 2,   // rendering to an offscreen RenderView
+        Hdr          = 1 << 3,   // ... a float one (G8.3: the scene before its tone curve); with OffscreenRt
+        CompactVertices = 1 << 4,   // the static mesh's vertices are CompactVertex (28 B)
     }
 
     public sealed class ShaderVariantCache : IDisposable
     {
-        // For M1 we have at most 4 variants (alpha × doublesided × rt).
-        private readonly sg_pipeline[] _pipelines = new sg_pipeline[8];
-        private readonly sg_shader[]   _shaders   = new sg_shader[8];
+        // ── Families ─────────────────────────────────────────────────────────────────
+        // A family = one shader + its 8 pipelines (alpha × double-sided × offscreen). A family is made the first time
+        // a draw asks for one of its pipelines, never before: a 2D game, or a 3D scene that has no skinned mesh, never
+        // compiles the shaders it does not draw with (a low-end GPU spends seconds on each — the PowerVR GE8320 of a
+        // Redmi 6A took over a minute for all twelve when they were made at start).
+        //
+        // LOW_TIER: when the GPU refuses a family's full shader (its uniform limits: the GE8320 has 1024 fragment
+        // components, the full light block alone needs 1028), the family is made from its LOW_TIER shader instead
+        // (16 lights, 4 spot shadows, 1 point shadow, skinning through the joint texture; GLSL ES 3.0 only) and every
+        // family made after it goes straight to LOW_TIER. A GPU that compiles the full shaders never loads a LOW_TIER one.
+        private sealed class Family
+        {
+            public readonly string Name;
+            public readonly Func<sg_backend, sg_shader_desc> FullDesc;
+            public readonly Func<sg_backend, sg_shader_desc>? LowDesc;
+            public readonly Func<sg_shader, PipelineFlags, sg_pipeline> Build;
+            public readonly int LowLightBytes;   // the LOW_TIER shader's light block, as sokol-shdc sized it (0 = not checked)
+            public readonly int ExpectedLowBytes;
+            public readonly sg_pipeline[] Pipelines = new sg_pipeline[32];   // the flags' 5 bits (Hdr: made when the GPU has an HDR format; CompactVertices: static families only)
+            public sg_shader Shader;
+            public bool Made;
+            public bool Low;
+            /// <summary>This family's Forward+ (CLUSTERED) shader, made when a Forward+ view first draws with it.</summary>
+            public Family? Clustered;
 
-        // M4: PBR base-variant pipelines, keyed by the same flag combination as blinn.
-        private readonly sg_pipeline[] _pbrPipelines = new sg_pipeline[8];
-        private sg_shader _pbrShader;
+            public Family(string name, Func<sg_backend, sg_shader_desc> full, Func<sg_backend, sg_shader_desc>? low,
+                          Func<sg_shader, PipelineFlags, sg_pipeline> build, int lowLightBytes, int expectedLowBytes)
+            {
+                Name = name; FullDesc = full; LowDesc = low; Build = build;
+                LowLightBytes = lowLightBytes; ExpectedLowBytes = expectedLowBytes;
+            }
+        }
 
-        // M4: PBR + 1-cascade directional-shadow variant (samples the slice-0 shadow map).
-        private readonly sg_pipeline[] _pbrCsm1Pipelines = new sg_pipeline[8];
-        private sg_shader _pbrCsm1Shader;
+        private static bool A(PipelineFlags f) => (f & PipelineFlags.AlphaBlend)  != 0;
+        private static bool D(PipelineFlags f) => (f & PipelineFlags.DoubleSided) != 0;
+        private static bool O(PipelineFlags f) => (f & PipelineFlags.OffscreenRt) != 0;
 
-        // M4: PBR + 4-cascade directional-shadow variant (samples atlas slices 0-3).
-        private readonly sg_pipeline[] _pbrCsm4Pipelines = new sg_pipeline[8];
-        private sg_shader _pbrCsm4Shader;
+        private static readonly int PbrLowLight = Unsafe.SizeOf<PbrLow.pbr_low_pbr_light_params_t>();
 
-        // M4: PBR + GPU skinning variant (per-vertex buffer extended to 80 B with joints/weights).
-        private readonly sg_pipeline[] _pbrSkinningPipelines = new sg_pipeline[8];
-        private sg_shader _pbrSkinningShader;
+        private readonly Family _blinn = new("blinn-phong",
+            blinn_phong_shader_desc, BlinnLow.blinn_phong_low_blinn_phong_shader_desc,
+            (s, f) => BuildPipeline(s, A(f), D(f), O(f)),
+            Unsafe.SizeOf<BlinnLow.blinn_phong_low_blinn_phong_fs_params_t>(), LowTierUniforms.BlinnFsBytes);
+        private readonly Family _pbr = new("pbr",
+            PbrShaders.pbr_pbr_program_shader_desc, PbrLow.pbr_low_pbr_program_shader_desc,
+            (s, f) => BuildPbrPipeline(s, A(f), D(f), O(f)), PbrLowLight, LowTierUniforms.PbrLightBytes);
+        private readonly Family _pbrCsm1 = new("pbr-csm1",
+            PbrCsm1.pbr_csm1_pbr_program_shader_desc, PbrCsm1Low.pbr_csm1_low_pbr_program_shader_desc,
+            (s, f) => BuildPbrCsm1Pipeline(s, A(f), D(f), O(f)), PbrLowLight, LowTierUniforms.PbrLightBytes);
+        private readonly Family _pbrCsm4 = new("pbr-csm4",
+            PbrCsm4.pbr_csm4_pbr_program_shader_desc, PbrCsm4Low.pbr_csm4_low_pbr_program_shader_desc,
+            (s, f) => BuildPbrCsm4Pipeline(s, A(f), D(f), O(f)), PbrLowLight, LowTierUniforms.PbrLightBytes);
+        // The skinning families share one 80 B vertex layout, so all six build with BuildPbrSkinningPipeline;
+        // their check is the vertex block without its bones (LowTierUniforms.ApplySkinnedVs).
+        private readonly Family _pbrSkin = new("pbr-skinning",
+            PbrSkinning.pbr_skinning_pbr_program_shader_desc, PbrSkinningLow.pbr_skinning_low_pbr_program_shader_desc,
+            (s, f) => BuildPbrSkinningPipeline(s, A(f), D(f), O(f)),
+            Unsafe.SizeOf<PbrSkinningLow.pbr_skinning_low_pbr_vs_params_t>(), LowTierUniforms.SkinnedVsBytes(0));
+        private readonly Family _pbrSkinCsm1 = new("pbr-skinning-csm1",
+            PbrSkinningCsm1.pbr_skinning_csm1_pbr_program_shader_desc, PbrSkinningCsm1Low.pbr_skinning_csm1_low_pbr_program_shader_desc,
+            (s, f) => BuildPbrSkinningPipeline(s, A(f), D(f), O(f)),
+            Unsafe.SizeOf<PbrSkinningCsm1Low.pbr_skinning_csm1_low_pbr_vs_params_t>(), LowTierUniforms.SkinnedVsBytes(1));
+        private readonly Family _pbrSkinCsm4 = new("pbr-skinning-csm4",
+            PbrSkinningCsm4.pbr_skinning_csm4_pbr_program_shader_desc, PbrSkinningCsm4Low.pbr_skinning_csm4_low_pbr_program_shader_desc,
+            (s, f) => BuildPbrSkinningPipeline(s, A(f), D(f), O(f)),
+            Unsafe.SizeOf<PbrSkinningCsm4Low.pbr_skinning_csm4_low_pbr_vs_params_t>(), LowTierUniforms.SkinnedVsBytes(4));
+        // Skinning + morph targets (morph-only meshes take this path too, with identity bones).
+        private readonly Family _pbrSkinMorph = new("pbr-skinning-morphing",
+            PbrSkinMorph.pbr_skinning_morphing_pbr_program_shader_desc, PbrSkinMorphLow.pbr_skinning_morphing_low_pbr_program_shader_desc,
+            (s, f) => BuildPbrSkinningPipeline(s, A(f), D(f), O(f)),
+            Unsafe.SizeOf<PbrSkinMorphLow.pbr_skinning_morphing_low_pbr_vs_params_t>(), LowTierUniforms.SkinnedVsBytes(0));
+        private readonly Family _pbrSkinMorphCsm1 = new("pbr-skinning-morphing-csm1",
+            PbrSkinMorphCsm1.pbr_skinning_morphing_csm1_pbr_program_shader_desc, PbrSkinMorphCsm1Low.pbr_skinning_morphing_csm1_low_pbr_program_shader_desc,
+            (s, f) => BuildPbrSkinningPipeline(s, A(f), D(f), O(f)),
+            Unsafe.SizeOf<PbrSkinMorphCsm1Low.pbr_skinning_morphing_csm1_low_pbr_vs_params_t>(), LowTierUniforms.SkinnedVsBytes(1));
+        private readonly Family _pbrSkinMorphCsm4 = new("pbr-skinning-morphing-csm4",
+            PbrSkinMorphCsm4.pbr_skinning_morphing_csm4_pbr_program_shader_desc, PbrSkinMorphCsm4Low.pbr_skinning_morphing_csm4_low_pbr_program_shader_desc,
+            (s, f) => BuildPbrSkinningPipeline(s, A(f), D(f), O(f)),
+            Unsafe.SizeOf<PbrSkinMorphCsm4Low.pbr_skinning_morphing_csm4_low_pbr_vs_params_t>(), LowTierUniforms.SkinnedVsBytes(4));
+        // Transmission (screen-space refraction): static meshes only; no alpha-blend variant of its own.
+        private readonly Family _pbrTransmission = new("pbr-transmission",
+            PbrTransmission.pbr_transmission_pbr_program_shader_desc, PbrTransmissionLow.pbr_transmission_low_pbr_program_shader_desc,
+            (s, f) => BuildPbrTransmissionPipeline(s, D(f), O(f)), PbrLowLight, LowTierUniforms.PbrLightBytes);
 
-        // M4: PBR + GPU skinning + 4-cascade directional shadow (skinned chars receive CSM).
-        private readonly sg_pipeline[] _pbrSkinningCsm4Pipelines = new sg_pipeline[8];
-        private sg_shader _pbrSkinningCsm4Shader;
-
-        // M4: PBR + GPU skinning + 1-cascade directional shadow (default CSM1-mode receive).
-        private readonly sg_pipeline[] _pbrSkinningCsm1Pipelines = new sg_pipeline[8];
-        private sg_shader _pbrSkinningCsm1Shader;
-
-        // M4: PBR + GPU skinning + morph targets. Same 80 B skinned vertex layout (morph displacements
-        // ride a texture indexed by gl_VertexIndex, not vertex attributes), so all three reuse
-        // BuildPbrSkinningPipeline. Morph-only meshes (no skin) take this path too with identity bones.
-        private readonly sg_pipeline[] _pbrSkinMorphPipelines     = new sg_pipeline[8];
-        private sg_shader _pbrSkinMorphShader;
-        private readonly sg_pipeline[] _pbrSkinMorphCsm1Pipelines = new sg_pipeline[8];
-        private sg_shader _pbrSkinMorphCsm1Shader;
-        private readonly sg_pipeline[] _pbrSkinMorphCsm4Pipelines = new sg_pipeline[8];
-        private sg_shader _pbrSkinMorphCsm4Shader;
-
-        // M4: PBR + KHR_materials_transmission (screen-space refraction). Static-mesh only —
-        // skinned/morph transmission deferred. Same 48 B vertex + 80 B instance layout as base PBR;
-        // binding 10 carries the captured screen-color framebuffer (no shadow atlas in this variant).
-        private readonly sg_pipeline[] _pbrTransmissionPipelines = new sg_pipeline[8];
-        private sg_shader _pbrTransmissionShader;
+        private readonly Family[] All;
         private bool _disposed;
+
+        public ShaderVariantCache()
+        {
+            // Forward+ (G8.2, CLUSTERED_LIGHTING_DESIGN.md): the same pipelines (vertex layouts) over the CLUSTERED shaders.
+            _pbr.Clustered              = new("pbr-clustered", PbrC.pbr_clustered_pbr_program_shader_desc, null, _pbr.Build, 0, 0);
+            _pbrCsm1.Clustered          = new("pbr-csm1-clustered", PbrCsm1C.pbr_csm1_clustered_pbr_program_shader_desc, null, _pbrCsm1.Build, 0, 0);
+            _pbrCsm4.Clustered          = new("pbr-csm4-clustered", PbrCsm4C.pbr_csm4_clustered_pbr_program_shader_desc, null, _pbrCsm4.Build, 0, 0);
+            _pbrSkin.Clustered          = new("pbr-skinning-clustered", PbrSkinningC.pbr_skinning_clustered_pbr_program_shader_desc, null, _pbrSkin.Build, 0, 0);
+            _pbrSkinCsm1.Clustered      = new("pbr-skinning-csm1-clustered", PbrSkinningCsm1C.pbr_skinning_csm1_clustered_pbr_program_shader_desc, null, _pbrSkinCsm1.Build, 0, 0);
+            _pbrSkinCsm4.Clustered      = new("pbr-skinning-csm4-clustered", PbrSkinningCsm4C.pbr_skinning_csm4_clustered_pbr_program_shader_desc, null, _pbrSkinCsm4.Build, 0, 0);
+            _pbrSkinMorph.Clustered     = new("pbr-skinning-morphing-clustered", PbrSkinMorphC.pbr_skinning_morphing_clustered_pbr_program_shader_desc, null, _pbrSkinMorph.Build, 0, 0);
+            _pbrSkinMorphCsm1.Clustered = new("pbr-skinning-morphing-csm1-clustered", PbrSkinMorphCsm1C.pbr_skinning_morphing_csm1_clustered_pbr_program_shader_desc, null, _pbrSkinMorphCsm1.Build, 0, 0);
+            _pbrSkinMorphCsm4.Clustered = new("pbr-skinning-morphing-csm4-clustered", PbrSkinMorphCsm4C.pbr_skinning_morphing_csm4_clustered_pbr_program_shader_desc, null, _pbrSkinMorphCsm4.Build, 0, 0);
+            _pbrTransmission.Clustered  = new("pbr-transmission-clustered", PbrTransmissionC.pbr_transmission_clustered_pbr_program_shader_desc, null, _pbrTransmission.Build, 0, 0);
+            var all = new List<Family> { _blinn, _pbr, _pbrCsm1, _pbrCsm4, _pbrSkin, _pbrSkinCsm1, _pbrSkinCsm4,
+                                         _pbrSkinMorph, _pbrSkinMorphCsm1, _pbrSkinMorphCsm4, _pbrTransmission };
+            foreach (var f in all.ToArray()) if (f.Clustered != null) all.Add(f.Clustered);
+            All = all.ToArray();
+        }
+
+        /// <summary>
+        /// Set by the renderer for each view: the view draws in Forward+ (a perspective view, the project's Rendering
+        /// Path Forward+, a GPU that is not LOW_TIER). The pipelines handed out are then the CLUSTERED ones.
+        /// </summary>
+        public static bool UseClustered { get; set; }
+
+        /// <summary>True once the GPU refused a CLUSTERED shader: Forward from then on (logged once).</summary>
+        public static bool ClusteredRefused { get; private set; }
+
+        /// <summary>
+        /// Forward+ can be drawn: not LOW_TIER — nor asked for (<see cref="ForceLowTier"/> on a GLES 3 / WebGL 2 GPU, which
+        /// a game may set after the start: the next family made is LOW_TIER) — and no CLUSTERED shader refused.
+        /// </summary>
+        public static bool ClusteredAllowed => !LowTier && !ClusteredRefused && !(ForceLowTier && _gles);
+        private static bool _gles;
+
+        /// <summary>True when the pipeline handed out last is a CLUSTERED one: the draw binds the view's cluster data.</summary>
+        public bool CurrentClustered { get; private set; }
+
+        /// <summary>
+        /// True once a full shader was refused by the GPU (or <see cref="ForceLowTier"/> asked for it): every family
+        /// made from then on uses its LOW_TIER shader, and every skinned mesh takes the joint-texture path
+        /// (<see cref="Animation.SkinnedCharacterRegistry.Entry.UsesTextureSkinning"/>).
+        /// </summary>
+        public static bool LowTier { get; private set; }
+
+        /// <summary>
+        /// Makes every family LOW_TIER from the start, as on a GPU that refuses the full shaders — so a check can see
+        /// the LOW_TIER picture on any GLES 3 / WebGL 2 device. Set it before the first 3D draw; it does nothing on
+        /// Metal, D3D11 and desktop GL (the LOW_TIER shaders are GLSL ES 3.0 only).
+        /// </summary>
+        public static bool ForceLowTier { get; set; }
+
+        /// <summary>
+        /// Every skinned mesh reads its bones from the joint texture, not from the bone array of its shader: on LOW_TIER,
+        /// and on a GLES 3 / WebGL 2 GPU whose reported vertex uniform components cannot hold that array (128 bones, 2,084
+        /// components with the rest of the block). Adreno GPUs report 1,024 and compile the shader all the same, but a bone
+        /// past their limit reads nothing right: a dancer's upper body came apart on a Galaxy A71 and an S20 FE.
+        /// </summary>
+        public static bool TextureSkinning => LowTier || _smallVertexUniforms;
+        private static bool _smallVertexUniforms;
+        private const int SkinnedVertexComponents = 2084;
+
+        /// <summary>
+        /// True when the pipeline handed out last belongs to a LOW_TIER shader: the uniform blocks applied after it go
+        /// through <see cref="LowTierUniforms"/> (as sokol's own state: a pipeline is applied, then its uniforms).
+        /// </summary>
+        public bool CurrentLow { get; private set; }
+
+        /// <summary>The names of the families made, with a shader (a check: which CLUSTERED ones a scene drew with).</summary>
+        public IEnumerable<string> MadeNames { get { foreach (var f in All) if (f.Made && f.Shader.id != 0) yield return f.Name; } }
+
+        /// <summary>How many families have been made (a check: a 2D scene makes none).</summary>
+        public int FamiliesMade { get { int n = 0; foreach (var f in All) if (f.Made) n++; return n; } }
 
         // ── lifecycle ────────────────────────────────────────────────────────────────
 
         public void Init()
         {
-            sg_shader shader = sg_make_shader(blinn_phong_shader_desc(sg_query_backend()));
-
-            // Create all pipeline variants we'll need at runtime.
-            // Variants enumerated at init time → AOT-safe (no runtime generic instantiation).
-            for (int i = 0; i < _pipelines.Length; i++)
-            {
-                var flags = (PipelineFlags)i;
-                bool alpha      = (flags & PipelineFlags.AlphaBlend)  != 0;
-                bool doubleSide = (flags & PipelineFlags.DoubleSided)  != 0;
-                bool offscreen  = (flags & PipelineFlags.OffscreenRt)  != 0;
-
-                _shaders[i]   = shader; // all variants share the same shader object
-                _pipelines[i] = BuildPipeline(shader, alpha, doubleSide, offscreen);
-            }
-
-            // ── M4: PBR base-variant pipelines (shared per-vertex + per-instance layout) ──
-            _pbrShader = sg_make_shader(PbrShaders.pbr_pbr_program_shader_desc(sg_query_backend()));
-            for (int i = 0; i < _pbrPipelines.Length; i++)
-            {
-                var flags = (PipelineFlags)i;
-                _pbrPipelines[i] = BuildPbrPipeline(
-                    _pbrShader,
-                    (flags & PipelineFlags.AlphaBlend)  != 0,
-                    (flags & PipelineFlags.DoubleSided) != 0,
-                    (flags & PipelineFlags.OffscreenRt) != 0);
-            }
-
-            // ── M4: PBR CSM1 (1-cascade directional shadow) — same vertex layout as base PBR ──
-            _pbrCsm1Shader = sg_make_shader(PbrCsm1.pbr_csm1_pbr_program_shader_desc(sg_query_backend()));
-            for (int i = 0; i < _pbrCsm1Pipelines.Length; i++)
-            {
-                var flags = (PipelineFlags)i;
-                _pbrCsm1Pipelines[i] = BuildPbrCsm1Pipeline(
-                    _pbrCsm1Shader,
-                    (flags & PipelineFlags.AlphaBlend)  != 0,
-                    (flags & PipelineFlags.DoubleSided) != 0,
-                    (flags & PipelineFlags.OffscreenRt) != 0);
-            }
-
-            // ── M4: PBR CSM4 (4-cascade directional shadow) — same vertex layout as base PBR ──
-            _pbrCsm4Shader = sg_make_shader(PbrCsm4.pbr_csm4_pbr_program_shader_desc(sg_query_backend()));
-            for (int i = 0; i < _pbrCsm4Pipelines.Length; i++)
-            {
-                var flags = (PipelineFlags)i;
-                _pbrCsm4Pipelines[i] = BuildPbrCsm4Pipeline(
-                    _pbrCsm4Shader,
-                    (flags & PipelineFlags.AlphaBlend)  != 0,
-                    (flags & PipelineFlags.DoubleSided) != 0,
-                    (flags & PipelineFlags.OffscreenRt) != 0);
-            }
-
-            // ── M4: PBR skinning (GPU bone skinning) — buffer 0 extended to 80 B (joints/weights) ──
-            _pbrSkinningShader = sg_make_shader(PbrSkinning.pbr_skinning_pbr_program_shader_desc(sg_query_backend()));
-            for (int i = 0; i < _pbrSkinningPipelines.Length; i++)
-            {
-                var flags = (PipelineFlags)i;
-                _pbrSkinningPipelines[i] = BuildPbrSkinningPipeline(
-                    _pbrSkinningShader,
-                    (flags & PipelineFlags.AlphaBlend)  != 0,
-                    (flags & PipelineFlags.DoubleSided) != 0,
-                    (flags & PipelineFlags.OffscreenRt) != 0);
-            }
-
-            // ── M4: PBR skinning + CSM4 — same 80 B vertex layout (attribute locations match), so
-            //        BuildPbrSkinningPipeline is reused with the skinning+csm4 shader. ──
-            _pbrSkinningCsm4Shader = sg_make_shader(PbrSkinningCsm4.pbr_skinning_csm4_pbr_program_shader_desc(sg_query_backend()));
-            for (int i = 0; i < _pbrSkinningCsm4Pipelines.Length; i++)
-            {
-                var flags = (PipelineFlags)i;
-                _pbrSkinningCsm4Pipelines[i] = BuildPbrSkinningPipeline(
-                    _pbrSkinningCsm4Shader,
-                    (flags & PipelineFlags.AlphaBlend)  != 0,
-                    (flags & PipelineFlags.DoubleSided) != 0,
-                    (flags & PipelineFlags.OffscreenRt) != 0);
-            }
-
-            // ── M4: PBR skinning + CSM1 — same 80 B layout, reuses BuildPbrSkinningPipeline. ──
-            _pbrSkinningCsm1Shader = sg_make_shader(PbrSkinningCsm1.pbr_skinning_csm1_pbr_program_shader_desc(sg_query_backend()));
-            for (int i = 0; i < _pbrSkinningCsm1Pipelines.Length; i++)
-            {
-                var flags = (PipelineFlags)i;
-                _pbrSkinningCsm1Pipelines[i] = BuildPbrSkinningPipeline(
-                    _pbrSkinningCsm1Shader,
-                    (flags & PipelineFlags.AlphaBlend)  != 0,
-                    (flags & PipelineFlags.DoubleSided) != 0,
-                    (flags & PipelineFlags.OffscreenRt) != 0);
-            }
-
-            // ── M4: PBR skinning + morph (no CSM / CSM1 / CSM4) — same 80 B layout, BuildPbrSkinningPipeline. ──
-            _pbrSkinMorphShader = sg_make_shader(PbrSkinMorph.pbr_skinning_morphing_pbr_program_shader_desc(sg_query_backend()));
-            for (int i = 0; i < _pbrSkinMorphPipelines.Length; i++)
-            {
-                var flags = (PipelineFlags)i;
-                _pbrSkinMorphPipelines[i] = BuildPbrSkinningPipeline(
-                    _pbrSkinMorphShader,
-                    (flags & PipelineFlags.AlphaBlend)  != 0,
-                    (flags & PipelineFlags.DoubleSided) != 0,
-                    (flags & PipelineFlags.OffscreenRt) != 0);
-            }
-
-            _pbrSkinMorphCsm1Shader = sg_make_shader(PbrSkinMorphCsm1.pbr_skinning_morphing_csm1_pbr_program_shader_desc(sg_query_backend()));
-            for (int i = 0; i < _pbrSkinMorphCsm1Pipelines.Length; i++)
-            {
-                var flags = (PipelineFlags)i;
-                _pbrSkinMorphCsm1Pipelines[i] = BuildPbrSkinningPipeline(
-                    _pbrSkinMorphCsm1Shader,
-                    (flags & PipelineFlags.AlphaBlend)  != 0,
-                    (flags & PipelineFlags.DoubleSided) != 0,
-                    (flags & PipelineFlags.OffscreenRt) != 0);
-            }
-
-            _pbrSkinMorphCsm4Shader = sg_make_shader(PbrSkinMorphCsm4.pbr_skinning_morphing_csm4_pbr_program_shader_desc(sg_query_backend()));
-            for (int i = 0; i < _pbrSkinMorphCsm4Pipelines.Length; i++)
-            {
-                var flags = (PipelineFlags)i;
-                _pbrSkinMorphCsm4Pipelines[i] = BuildPbrSkinningPipeline(
-                    _pbrSkinMorphCsm4Shader,
-                    (flags & PipelineFlags.AlphaBlend)  != 0,
-                    (flags & PipelineFlags.DoubleSided) != 0,
-                    (flags & PipelineFlags.OffscreenRt) != 0);
-            }
-
-            // ── M4: PBR transmission (screen-space refraction) — base PBR vertex layout. ──
-            _pbrTransmissionShader = sg_make_shader(PbrTransmission.pbr_transmission_pbr_program_shader_desc(sg_query_backend()));
-            for (int i = 0; i < _pbrTransmissionPipelines.Length; i++)
-            {
-                var flags = (PipelineFlags)i;
-                _pbrTransmissionPipelines[i] = BuildPbrTransmissionPipeline(
-                    _pbrTransmissionShader,
-                    (flags & PipelineFlags.DoubleSided) != 0,
-                    (flags & PipelineFlags.OffscreenRt) != 0);
-            }
+            // Nothing is made here: each family is made by the first draw that asks for it (Get).
+            var backend = sg_query_backend();
+            _gles = backend == sg_backend.SG_BACKEND_GLES3;
+            HdrFormat = FindHdrFormat();
+            if (ForceLowTier && backend == sg_backend.SG_BACKEND_GLES3) LowTier = true;
+            int vertexComponents = sg_query_limits().gl_max_vertex_uniform_components;
+            _smallVertexUniforms = backend == sg_backend.SG_BACKEND_GLES3 && vertexComponents < SkinnedVertexComponents;
+            if (backend == sg_backend.SG_BACKEND_GLES3)
+                unsafe
+                {
+                    Sokol.SLog.slog_func_native("Framework", 3, 0,
+                        $"GPU: vertex uniform components {vertexComponents}; skinning through the joint texture: {(TextureSkinning ? "yes" : "no")}", 0, "ShaderVariantCache.cs", null);
+                }
         }
 
-        /// <summary>Look up the cached pipeline for the given flag combination.</summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public sg_pipeline GetPipeline(PipelineFlags flags)
-            => _pipelines[(int)flags & 0x07];
+        /// <summary>A full shader named <paramref name="what"/> was refused by the GPU: LOW_TIER from now on.</summary>
+        internal static void MarkLowTier(string what)
+        {
+            if (!LowTier)
+                Logger.Warning($"[ShaderVariantCache] the GPU refused the '{what}' shader (its uniform limits) — " +
+                               "using the LOW_TIER shaders from now on: 16 lights, 4 spot shadows, 1 point shadow");
+            LowTier = true;
+        }
+
+        private sg_pipeline Get(Family f, PipelineFlags flags)
+        {
+            if (UseClustered && f.Clustered is { } c && ClusteredAllowed)
+            {
+                if (!c.Made) MakeClustered(c);
+                if (!ClusteredRefused)
+                {
+                    CurrentLow = false;
+                    CurrentClustered = true;
+                    return Pipeline(c, flags);
+                }
+            }
+            CurrentClustered = false;
+            if (!f.Made) Make(f);
+            CurrentLow = f.Low;
+            return Pipeline(f, flags);
+        }
+
+        /// <summary>
+        /// The float format an HDR target is drawn in (G8.3): RG11B10F when the GPU can draw into it and blend, else
+        /// RGBA16F, else none (<see cref="sg_pixel_format._SG_PIXELFORMAT_DEFAULT"/>: no HDR pipelines are made).
+        /// </summary>
+        public static sg_pixel_format HdrFormat { get; private set; }
+        public static bool HasHdr => HdrFormat != sg_pixel_format._SG_PIXELFORMAT_DEFAULT && !ForceNoHdr;
+        /// <summary>As on a GPU without float render targets (a check sees the in-shader fallback anywhere).</summary>
+        public static bool ForceNoHdr { get; set; }
+        private static bool _buildHdr;   // while a family's HDR pipelines are made
+        private static bool _buildCompact;   // while a family's compact-vertex pipelines are made (the static families read it)
+
+        /// <summary>
+        /// A static mesh's pipeline made for <see cref="Resources.CompactVertex"/>: the ObjVertex
+        /// layout's attributes of buffer 0 found by their place and given the compact one's - position 3 floats, normal and
+        /// tangent 4 signed normalised bytes, each UV 2 unsigned normalised shorts - in 28 bytes. The shaders are the same.
+        /// </summary>
+        internal static void MakeCompact(ref sg_pipeline_desc d)
+        {
+            if (d.layout.buffers[0].stride != 56) return;
+            d.layout.buffers[0].stride = Resources.CompactVertex.SizeBytes;
+            for (int i = 0; i < 16; i++)
+            {
+                var a = d.layout.attrs[i];
+                if (a.format == sg_vertex_format.SG_VERTEXFORMAT_INVALID || a.buffer_index != 0) continue;
+                (a.offset, a.format) = a.offset switch
+                {
+                    0  => (0,  sg_vertex_format.SG_VERTEXFORMAT_FLOAT3),
+                    12 => (12, sg_vertex_format.SG_VERTEXFORMAT_BYTE4N),
+                    24 => (16, sg_vertex_format.SG_VERTEXFORMAT_USHORT2N),
+                    32 => (20, sg_vertex_format.SG_VERTEXFORMAT_BYTE4N),
+                    48 => (24, sg_vertex_format.SG_VERTEXFORMAT_USHORT2N),
+                    _  => (a.offset, a.format),
+                };
+                d.layout.attrs[i] = a;
+            }
+        }
+        private static sg_pixel_format OffscreenColor => _buildHdr ? HdrFormat : SG_PIXELFORMAT_RGBA8;
+
+        private static sg_pixel_format FindHdrFormat()
+        {
+            foreach (var f in new[] { sg_pixel_format.SG_PIXELFORMAT_RG11B10F, sg_pixel_format.SG_PIXELFORMAT_RGBA16F })
+            {
+                var info = sg_query_pixelformat(f);
+                if (info.render && info.blend) return f;
+            }
+            return sg_pixel_format._SG_PIXELFORMAT_DEFAULT;
+        }
+
+        // A family's pipeline for these flags, made the first time it is asked for: a family holds only the variants a
+        // project draws with (21 families × 16 kinds made at once overran the pipeline pool — G8.3's regression).
+        private static sg_pipeline Pipeline(Family f, PipelineFlags flags)
+        {
+            int i = (int)flags & 0x1F;
+            if (f.Pipelines[i].id == 0 && f.Shader.id != 0)
+            {
+                _buildHdr = (i & (int)PipelineFlags.Hdr) != 0;
+                _buildCompact = (i & (int)PipelineFlags.CompactVertices) != 0;
+                f.Pipelines[i] = f.Build(f.Shader, (PipelineFlags)i);
+                _buildHdr = false;
+                _buildCompact = false;
+            }
+            return f.Pipelines[i];
+        }
+
+        // A CLUSTERED family: no LOW_TIER shader of its own — a GPU that refuses it draws in Forward from then on.
+        private void MakeClustered(Family f)
+        {
+            f.Made = true;
+            var shader = sg_make_shader(f.FullDesc(sg_query_backend()));
+            if (sg_query_shader_state(shader) == sg_resource_state.SG_RESOURCESTATE_FAILED)
+            {
+                sg_destroy_shader(shader);
+                if (!ClusteredRefused)
+                    Logger.Warning($"[ShaderVariantCache] the GPU refused the '{f.Name}' shader — Forward (32 lights) from now on");
+                ClusteredRefused = true;
+                return;
+            }
+            f.Shader = shader;
+            // its pipelines are made as they are asked for (Pipeline)
+        }
+
+        private void Make(Family f)
+        {
+            f.Made = true;
+            var backend = sg_query_backend();
+            if (ForceLowTier && backend == sg_backend.SG_BACKEND_GLES3) LowTier = true;
+            bool lowAvailable = backend == sg_backend.SG_BACKEND_GLES3;
+            sg_shader shader = default;
+            if (!LowTier || !lowAvailable)
+            {
+                shader = sg_make_shader(f.FullDesc(backend));
+                if (sg_query_shader_state(shader) == sg_resource_state.SG_RESOURCESTATE_FAILED && lowAvailable)
+                {
+                    sg_destroy_shader(shader);
+                    shader = default;
+                    MarkLowTier(f.Name);
+                }
+            }
+            if (shader.id == 0)
+            {
+                shader = sg_make_shader(f.LowDesc!(backend));
+                f.Low = true;
+                if (f.LowLightBytes != f.ExpectedLowBytes)
+                    Logger.Error($"[ShaderVariantCache] LOW_TIER '{f.Name}': block is {f.LowLightBytes} bytes, LowTierUniforms packs {f.ExpectedLowBytes}");
+                if (sg_query_shader_state(shader) == sg_resource_state.SG_RESOURCESTATE_FAILED)
+                    Logger.Error($"[ShaderVariantCache] the GPU refused the LOW_TIER '{f.Name}' shader too — its meshes are not drawn");
+            }
+            f.Shader = shader;
+            // its pipelines are made as they are asked for (Pipeline)
+        }
+
+        /// <summary>Look up the Blinn-Phong pipeline for the given flag combination.</summary>
+        public sg_pipeline GetPipeline(PipelineFlags flags) => Get(_blinn, flags);
 
         /// <summary>Look up the cached PBR (base-variant) pipeline for the given flag combination.</summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public sg_pipeline GetPbrPipeline(PipelineFlags flags)
-            => _pbrPipelines[(int)flags & 0x07];
+        public sg_pipeline GetPbrPipeline(PipelineFlags flags) => Get(_pbr, flags);
 
         /// <summary>PBR pipeline that also samples the 1-cascade directional shadow.</summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public sg_pipeline GetPbrCsm1Pipeline(PipelineFlags flags)
-            => _pbrCsm1Pipelines[(int)flags & 0x07];
+        public sg_pipeline GetPbrCsm1Pipeline(PipelineFlags flags) => Get(_pbrCsm1, flags);
 
         /// <summary>PBR pipeline that also samples the 4-cascade directional shadow.</summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public sg_pipeline GetPbrCsm4Pipeline(PipelineFlags flags)
-            => _pbrCsm4Pipelines[(int)flags & 0x07];
+        public sg_pipeline GetPbrCsm4Pipeline(PipelineFlags flags) => Get(_pbrCsm4, flags);
+
+        // ── Shader graphs (G8.10, docs SHADER_GRAPH_DESIGN.md) ────────────────────────────────────────────────────
+        // A graph's shaders keep pbr.glsl's attributes, blocks and slots, so its families use the engine's PBR pipeline
+        // builders; one family per graph and cascade count (its Forward+ twin and LOW_TIER shader inside it, chosen by Get
+        // as the engine's are), remade when the graph's shaders change (its source's Version: the editor's Save).
+        private sealed class GraphEntry { public int Version; public Family Family = null!; }
+        private readonly Dictionary<(string Key, int Cascades), GraphEntry> _graphs = new();
+
+        private static sg_shader_desc GraphDesc(Materials.Graph.IGraphShaderSource src, string variant, sg_backend backend)
+            => src.Describe(variant, backend, out var d) ? d : default;
+
+        /// <summary>
+        /// A shader graph's pipeline for a static mesh with <paramref name="cascades"/> shadow cascades (0, 1, 4) and these
+        /// flags, and the variant it is (for the graph's parameters' place). Default when the graph's shader could not be
+        /// made: the caller draws with the engine's PBR shader.
+        /// </summary>
+        public sg_pipeline GetGraphPipeline(Materials.Graph.IGraphShaderSource src, int cascades, PipelineFlags flags, out string variant)
+        {
+            var key = (src.Key, cascades);
+            if (!_graphs.TryGetValue(key, out var e) || e.Version != src.Version)
+            {
+                if (e != null) DestroyFamily(e.Family);
+                var engine = cascades == 4 ? _pbrCsm4 : cascades == 1 ? _pbrCsm1 : _pbr;
+                string full = Materials.Graph.GraphShaders.Variant(cascades, false, false);
+                string low = Materials.Graph.GraphShaders.Variant(cascades, false, true);
+                string clustered = Materials.Graph.GraphShaders.Variant(cascades, true, false);
+                var f = new Family($"graph:{src.Key}:{full}", b => GraphDesc(src, full, b), b => GraphDesc(src, low, b), engine.Build,
+                                   PbrLowLight, LowTierUniforms.PbrLightBytes);
+                f.Clustered = new Family($"graph:{src.Key}:{clustered}", b => GraphDesc(src, clustered, b), null, engine.Build, 0, 0);
+                e = new GraphEntry { Version = src.Version, Family = f };
+                _graphs[key] = e;
+            }
+            var p = Get(e.Family, flags);
+            variant = Materials.Graph.GraphShaders.Variant(cascades, CurrentClustered, CurrentLow);
+            return p.id != 0 && sg_query_pipeline_state(p) == sg_resource_state.SG_RESOURCESTATE_VALID ? p : default;
+        }
+
+        private static void DestroyFamily(Family f)
+        {
+            if (f.Clustered != null) DestroyFamily(f.Clustered);
+            for (int i = 0; i < f.Pipelines.Length; i++)
+            {
+                if (f.Pipelines[i].id != 0) sg_destroy_pipeline(f.Pipelines[i]);
+                f.Pipelines[i] = default;
+            }
+            if (f.Shader.id != 0) sg_destroy_shader(f.Shader);
+            f.Shader = default;
+            f.Made = false;
+        }
 
         /// <summary>PBR pipeline with GPU skinning (80 B per-vertex buffer: +joints_0,+weights_0).</summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public sg_pipeline GetPbrSkinningPipeline(PipelineFlags flags)
-            => _pbrSkinningPipelines[(int)flags & 0x07];
+        public sg_pipeline GetPbrSkinningPipeline(PipelineFlags flags) => Get(_pbrSkin, flags);
 
         /// <summary>GPU-skinning PBR pipeline that also samples the 4-cascade directional shadow.</summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public sg_pipeline GetPbrSkinningCsm4Pipeline(PipelineFlags flags)
-            => _pbrSkinningCsm4Pipelines[(int)flags & 0x07];
+        public sg_pipeline GetPbrSkinningCsm4Pipeline(PipelineFlags flags) => Get(_pbrSkinCsm4, flags);
 
         /// <summary>GPU-skinning PBR pipeline that also samples the 1-cascade directional shadow.</summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public sg_pipeline GetPbrSkinningCsm1Pipeline(PipelineFlags flags)
-            => _pbrSkinningCsm1Pipelines[(int)flags & 0x07];
+        public sg_pipeline GetPbrSkinningCsm1Pipeline(PipelineFlags flags) => Get(_pbrSkinCsm1, flags);
 
         /// <summary>GPU-skinning + morph-target PBR pipeline (no directional CSM).</summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public sg_pipeline GetPbrSkinMorphPipeline(PipelineFlags flags)
-            => _pbrSkinMorphPipelines[(int)flags & 0x07];
+        public sg_pipeline GetPbrSkinMorphPipeline(PipelineFlags flags) => Get(_pbrSkinMorph, flags);
 
         /// <summary>GPU-skinning + morph-target PBR pipeline that also samples the 1-cascade directional shadow.</summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public sg_pipeline GetPbrSkinMorphCsm1Pipeline(PipelineFlags flags)
-            => _pbrSkinMorphCsm1Pipelines[(int)flags & 0x07];
+        public sg_pipeline GetPbrSkinMorphCsm1Pipeline(PipelineFlags flags) => Get(_pbrSkinMorphCsm1, flags);
 
         /// <summary>GPU-skinning + morph-target PBR pipeline that also samples the 4-cascade directional shadow.</summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public sg_pipeline GetPbrSkinMorphCsm4Pipeline(PipelineFlags flags)
-            => _pbrSkinMorphCsm4Pipelines[(int)flags & 0x07];
+        public sg_pipeline GetPbrSkinMorphCsm4Pipeline(PipelineFlags flags) => Get(_pbrSkinMorphCsm4, flags);
 
         /// <summary>PBR transmission pipeline (screen-space refraction; samples the captured screen color).</summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public sg_pipeline GetPbrTransmissionPipeline(PipelineFlags flags)
-            => _pbrTransmissionPipelines[(int)flags & 0x07];
-
-        /// <summary>The shared shader object (for inspecting reflection).</summary>
-        public sg_shader Shader => _shaders[0];
+        public sg_pipeline GetPbrTransmissionPipeline(PipelineFlags flags) => Get(_pbrTransmission, flags);
 
         // ── pipeline builder ─────────────────────────────────────────────────────────
 
@@ -383,7 +566,7 @@ namespace GameEditor.Framework.Renderer.Server
             // ── Pixel format ─────────────────────────────────────────────────────────
             if (offscreen)
             {
-                desc.colors[0].pixel_format = SG_PIXELFORMAT_RGBA8;
+                desc.colors[0].pixel_format = OffscreenColor;
                 desc.depth.pixel_format     = SG_PIXELFORMAT_DEPTH;
                 desc.sample_count           = 1;
             }
@@ -396,6 +579,7 @@ namespace GameEditor.Framework.Renderer.Server
                 desc.sample_count           = sc.sample_count;
             }
 
+            if (_buildCompact) MakeCompact(ref desc);
             return sg_make_pipeline(desc);
         }
 
@@ -463,7 +647,7 @@ namespace GameEditor.Framework.Renderer.Server
 
             if (offscreen)
             {
-                desc.colors[0].pixel_format = SG_PIXELFORMAT_RGBA8;
+                desc.colors[0].pixel_format = OffscreenColor;
                 desc.depth.pixel_format     = SG_PIXELFORMAT_DEPTH;
                 desc.sample_count           = 1;
             }
@@ -475,6 +659,7 @@ namespace GameEditor.Framework.Renderer.Server
                 desc.sample_count           = sc.sample_count;
             }
 
+            if (_buildCompact) MakeCompact(ref desc);
             return sg_make_pipeline(desc);
         }
 
@@ -544,7 +729,7 @@ namespace GameEditor.Framework.Renderer.Server
 
             if (offscreen)
             {
-                desc.colors[0].pixel_format = SG_PIXELFORMAT_RGBA8;
+                desc.colors[0].pixel_format = OffscreenColor;
                 desc.depth.pixel_format     = SG_PIXELFORMAT_DEPTH;
                 desc.sample_count           = 1;
             }
@@ -618,7 +803,7 @@ namespace GameEditor.Framework.Renderer.Server
 
             if (offscreen)
             {
-                desc.colors[0].pixel_format = SG_PIXELFORMAT_RGBA8;
+                desc.colors[0].pixel_format = OffscreenColor;
                 desc.depth.pixel_format     = SG_PIXELFORMAT_DEPTH;
                 desc.sample_count           = 1;
             }
@@ -630,6 +815,7 @@ namespace GameEditor.Framework.Renderer.Server
                 desc.sample_count           = sc.sample_count;
             }
 
+            if (_buildCompact) MakeCompact(ref desc);
             return sg_make_pipeline(desc);
         }
 
@@ -691,7 +877,7 @@ namespace GameEditor.Framework.Renderer.Server
 
             if (offscreen)
             {
-                desc.colors[0].pixel_format = SG_PIXELFORMAT_RGBA8;
+                desc.colors[0].pixel_format = OffscreenColor;
                 desc.depth.pixel_format     = SG_PIXELFORMAT_DEPTH;
                 desc.sample_count           = 1;
             }
@@ -703,6 +889,7 @@ namespace GameEditor.Framework.Renderer.Server
                 desc.sample_count           = sc.sample_count;
             }
 
+            if (_buildCompact) MakeCompact(ref desc);
             return sg_make_pipeline(desc);
         }
 
@@ -755,7 +942,7 @@ namespace GameEditor.Framework.Renderer.Server
 
             if (offscreen)
             {
-                desc.colors[0].pixel_format = SG_PIXELFORMAT_RGBA8;
+                desc.colors[0].pixel_format = OffscreenColor;
                 desc.depth.pixel_format     = SG_PIXELFORMAT_DEPTH;
                 desc.sample_count           = 1;
             }
@@ -767,6 +954,7 @@ namespace GameEditor.Framework.Renderer.Server
                 desc.sample_count           = sc.sample_count;
             }
 
+            if (_buildCompact) MakeCompact(ref desc);
             return sg_make_pipeline(desc);
         }
 
@@ -774,133 +962,24 @@ namespace GameEditor.Framework.Renderer.Server
 
         public void Shutdown()
         {
-            // Destroy all pipeline variants.
-            for (int i = 0; i < _pipelines.Length; i++)
+            foreach (var g in _graphs.Values) DestroyFamily(g.Family);
+            _graphs.Clear();
+            foreach (var f in All)
             {
-                if (_pipelines[i].id != 0)
+                for (int i = 0; i < f.Pipelines.Length; i++)
                 {
-                    sg_destroy_pipeline(_pipelines[i]);
-                    _pipelines[i] = default;
+                    if (f.Pipelines[i].id != 0) sg_destroy_pipeline(f.Pipelines[i]);
+                    f.Pipelines[i] = default;
                 }
+                if (f.Shader.id != 0) sg_destroy_shader(f.Shader);
+                f.Shader = default;
+                f.Made = false;
+                f.Low = false;
             }
-
-            // Destroy PBR pipeline variants + shader.
-            for (int i = 0; i < _pbrPipelines.Length; i++)
-            {
-                if (_pbrPipelines[i].id != 0)
-                {
-                    sg_destroy_pipeline(_pbrPipelines[i]);
-                    _pbrPipelines[i] = default;
-                }
-            }
-            if (_pbrShader.id != 0)
-            {
-                sg_destroy_shader(_pbrShader);
-                _pbrShader = default;
-            }
-
-            for (int i = 0; i < _pbrCsm1Pipelines.Length; i++)
-            {
-                if (_pbrCsm1Pipelines[i].id != 0)
-                {
-                    sg_destroy_pipeline(_pbrCsm1Pipelines[i]);
-                    _pbrCsm1Pipelines[i] = default;
-                }
-            }
-            if (_pbrCsm1Shader.id != 0)
-            {
-                sg_destroy_shader(_pbrCsm1Shader);
-                _pbrCsm1Shader = default;
-            }
-
-            for (int i = 0; i < _pbrCsm4Pipelines.Length; i++)
-            {
-                if (_pbrCsm4Pipelines[i].id != 0)
-                {
-                    sg_destroy_pipeline(_pbrCsm4Pipelines[i]);
-                    _pbrCsm4Pipelines[i] = default;
-                }
-            }
-            if (_pbrCsm4Shader.id != 0)
-            {
-                sg_destroy_shader(_pbrCsm4Shader);
-                _pbrCsm4Shader = default;
-            }
-
-            for (int i = 0; i < _pbrSkinningPipelines.Length; i++)
-            {
-                if (_pbrSkinningPipelines[i].id != 0)
-                {
-                    sg_destroy_pipeline(_pbrSkinningPipelines[i]);
-                    _pbrSkinningPipelines[i] = default;
-                }
-            }
-            if (_pbrSkinningShader.id != 0)
-            {
-                sg_destroy_shader(_pbrSkinningShader);
-                _pbrSkinningShader = default;
-            }
-
-            for (int i = 0; i < _pbrSkinningCsm4Pipelines.Length; i++)
-            {
-                if (_pbrSkinningCsm4Pipelines[i].id != 0)
-                {
-                    sg_destroy_pipeline(_pbrSkinningCsm4Pipelines[i]);
-                    _pbrSkinningCsm4Pipelines[i] = default;
-                }
-            }
-            if (_pbrSkinningCsm4Shader.id != 0)
-            {
-                sg_destroy_shader(_pbrSkinningCsm4Shader);
-                _pbrSkinningCsm4Shader = default;
-            }
-
-            for (int i = 0; i < _pbrSkinningCsm1Pipelines.Length; i++)
-            {
-                if (_pbrSkinningCsm1Pipelines[i].id != 0)
-                {
-                    sg_destroy_pipeline(_pbrSkinningCsm1Pipelines[i]);
-                    _pbrSkinningCsm1Pipelines[i] = default;
-                }
-            }
-            if (_pbrSkinningCsm1Shader.id != 0)
-            {
-                sg_destroy_shader(_pbrSkinningCsm1Shader);
-                _pbrSkinningCsm1Shader = default;
-            }
-
-            // Skinning + morph variants (no CSM / CSM1 / CSM4).
-            DestroyPipelineSet(_pbrSkinMorphPipelines,     ref _pbrSkinMorphShader);
-            DestroyPipelineSet(_pbrSkinMorphCsm1Pipelines, ref _pbrSkinMorphCsm1Shader);
-            DestroyPipelineSet(_pbrSkinMorphCsm4Pipelines, ref _pbrSkinMorphCsm4Shader);
-
-            // Transmission (screen-space refraction) variant.
-            DestroyPipelineSet(_pbrTransmissionPipelines,  ref _pbrTransmissionShader);
-
-            // Destroy the single shader object (shared across all variants).
-            if (_shaders[0].id != 0)
-            {
-                sg_destroy_shader(_shaders[0]);
-                for (int i = 0; i < _shaders.Length; i++)
-                    _shaders[i] = default;
-            }
-        }
-
-        private static void DestroyPipelineSet(sg_pipeline[] pipelines, ref sg_shader shader)
-        {
-            for (int i = 0; i < pipelines.Length; i++)
-            {
-                if (pipelines[i].id != 0)
-                {
-                    sg_destroy_pipeline(pipelines[i]);
-                    pipelines[i] = default;
-                }
-            }
-            if (shader.id != 0)
-            {
-                sg_destroy_shader(shader);
-                shader = default;
-            }
+            CurrentLow = false;
+            CurrentClustered = false;
+            LowTier = false;
+            ClusteredRefused = false;
         }
 
         public void Dispose()

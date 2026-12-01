@@ -6,11 +6,14 @@ using GameEditor.Framework.Renderer;
 using GameEditor.Framework.Renderer.Server;
 using GameEditor.Framework.Renderer.Server.Animation;
 using GameEditor.Framework.Renderer.Server.Materials;
+using GameEditor.Framework.Assets;
 using GameEditor.Framework.Core;
 using GameEditor.Framework.ECS;
 using GameEditor.Framework.ECS.Components;
 using GameEditor.Framework.Physics;
 using GameEditor.Framework.Scripting;
+
+using Profiler = GameEditor.Framework.Diagnostics.Profiler;
 
 namespace GameEditor.Framework.Scene
 {
@@ -22,14 +25,16 @@ namespace GameEditor.Framework.Scene
         // JSON snapshot of the scene captured when Play() is called; restored on Stop().
         private static string? _playSnapshot;
 
-        // Async mesh loads in flight (keyed by MeshPath); avoids duplicate SFilesystem requests.
-        private static readonly HashSet<string> _pendingMeshLoads = new(StringComparer.Ordinal);
-        // glTF/GLB files whose resources are currently being (re-)registered — dedupes the
-        // per-file preload when many entities reference the same imported model.
-        private static readonly HashSet<string> _pendingGltfPreloads = new(StringComparer.Ordinal);
-
         // ---- Physics -------------------------------------------------------
         private static IPhysicsWorld? _physics;
+        // Replaces Jolt for the Play session when the scene names a backend the factory can create.
+        private static ISceneSimulator? _simulator;
+
+        /// <summary>
+        /// Creates the simulator for a non-Jolt <see cref="Scene.PhysicsBackend"/> (the argument).
+        /// Returns null for a backend it does not provide. When unset or null-returning, Play uses Jolt.
+        /// </summary>
+        public static Func<string, ISceneSimulator?>? SimulatorFactory { get; set; }
         private static readonly Dictionary<Entity, PhysicsBodyHandle>      _entityToHandle    = new();
         private static readonly Dictionary<int, Entity>                     _handleToEntity    = new();
         private static readonly Dictionary<Entity, CharacterHandle>         _entityToCharHandle = new();
@@ -88,6 +93,7 @@ namespace GameEditor.Framework.Scene
         {
             ActiveScene?.Clear();
             EventBus.RaiseSceneUnloaded();
+            Renderer.Server.GI.Lightmaps.Unload();   // M8a: a new scene has no bake
             ActiveScene = new Scene(name);
             EventBus.RaiseSceneLoaded();
             UndoStack.Clear();
@@ -96,7 +102,17 @@ namespace GameEditor.Framework.Scene
         public static void SaveScene(string path)
         {
             if (ActiveScene == null) return;
-            string compact = SceneSerializer.Serialize(ActiveScene);
+            if (GameChangedScene)
+            {
+                // What is in the world is another scene's entities under the open scene's name and file.
+                Logger.Warning($"[SceneManager] Nothing was saved: the game that plays went to another scene ({CurrentSceneKey}), and Stop gives back the one that was open. Stop the game first.");
+                return;
+            }
+            EventBus.RaiseSceneSaving();
+            // In an editor: a file made since the project was opened has its id before the scene that names it is written.
+            if (AssetDatabase.Root != null)
+                foreach (string note in AssetDatabase.Sync().Notes) Logger.Warning("[Assets] " + note);
+            string compact = AssetRefs.Stamp(SceneSerializer.Serialize(ActiveScene));   // with the id of each file it names
 
             // Re-format as indented JSON for human readability.
             // Uses Utf8JsonWriter directly — avoids JsonSerializer.Serialize which requires
@@ -116,6 +132,8 @@ namespace GameEditor.Framework.Scene
             SokolFile.WriteAllText(path, json);
             ActiveScene.FilePath = path;
             ActiveScene.IsDirty = false;
+            // A prefab that is open like a scene was written: what was loaded of it, and of prefabs holding it, is stale.
+            if (path.EndsWith(PrefabLibrary.Extension, StringComparison.OrdinalIgnoreCase)) PrefabLibrary.Invalidate();
             Logger.Info($"Scene saved to {path}");
         }
 
@@ -129,45 +147,396 @@ namespace GameEditor.Framework.Scene
             EventBus.RaiseSceneUnloaded();
             ActiveScene ??= new Scene("Untitled");
             string json = SokolFile.ReadAllText(path);
+            PrefabLibrary.Invalidate();   // a scene read from its file takes its prefabs from their files as they are now
             SceneSerializer.Deserialize(json, ActiveScene);
             ActiveScene.FilePath = path;
             ActiveScene.IsDirty = false;
             PreloadSceneMeshes();
             PreloadSceneMaterials();
+            // M8a: the scene's bake, beside it in the project (the editor reads scenes from their files)
+            Renderer.Server.GI.Lightmaps.Unload();
+            if (ConfigManager.HasProject)
+            {
+                string assets = System.IO.Path.Combine(ConfigManager.ProjectFolder!, "Assets");
+                string full = System.IO.Path.GetFullPath(path);
+                if (full.StartsWith(System.IO.Path.GetFullPath(assets), StringComparison.Ordinal))
+                    Renderer.Server.GI.Lightmaps.LoadFromFolder(assets, System.IO.Path.GetRelativePath(assets, full));
+            }
             EventBus.RaiseSceneLoaded();
             UndoStack.Clear();
             Logger.Info($"Scene loaded from {path}");
         }
 
-        public static void LoadSceneFromAssetsAsync(string assetPath)
+        /// <summary>
+        /// The open scene made again from its text, keeping its file and whether it has changes (the editor: a game's DLL
+        /// loaded again - its own components read with the new types). The undo history is cleared, as when a scene is opened.
+        /// </summary>
+        public static void ReloadActiveScene(string json)
         {
+            if (ActiveScene == null) return;
+            string? file = ActiveScene.FilePath;
+            bool dirty = ActiveScene.IsDirty;
+            EventBus.RaiseSceneUnloaded();
+            SceneSerializer.Deserialize(json, ActiveScene);
+            ActiveScene.FilePath = file;
+            ActiveScene.IsDirty = dirty;
+            PreloadSceneMeshes();
+            PreloadSceneMaterials();
+            EventBus.RaiseSceneLoaded();
+            UndoStack.Clear();
+        }
+
+        public static void LoadSceneFromAssetsAsync(string assetPath)
+            => ReadSceneFromAssets(assetPath, false, (json, loaded) => Loaded(json, loaded, assetPath), null);
+
+        // ── How long a built game took to load a scene (G12.1, docs/SCENE_LOAD_DESIGN.md) ────────────────
+
+        private sealed class LoadTimes
+        {
+            public string Key = "";
+            public long Started = System.Diagnostics.Stopwatch.GetTimestamp();
+            public double File, Prefabs, Maps, Sheets, Sounds, Tracks, Clips, Read, Entities, Asked;
+            public int Bytes;
+            public bool WaitingForAssets;
+            public double Now => System.Diagnostics.Stopwatch.GetElapsedTime(Started).TotalMilliseconds;
+        }
+
+        private static LoadTimes? _loadTimes;
+
+        /// <summary>
+        /// Once a frame (a built game): when the scene that was read has every file it named — no file on its way —
+        /// says how long each part of its load took, from the ask: <c>[SceneLoad] key file=… prefabs=… maps=… sheets=…
+        /// sounds=… tracks=… clips=… read=… entities=… asked=… assets=… total=… bytes=… entities_made=…</c> (milliseconds).
+        /// </summary>
+        public static void TickLoadTimes()
+        {
+            if (_loadTimes is not { WaitingForAssets: true } t) return;
+            if (SFilesystem.PendingRequestCount + SFilesystem.ActiveRequestCount > 0) return;
+            _loadTimes = null;
+            double now = t.Now;
+            int made = 0;
+            foreach (var _ in ECSWorld.Instance.Entities) made++;
+            Logger.Info(System.FormattableString.Invariant(
+                $"[SceneLoad] {t.Key} file={t.File:0} prefabs={t.Prefabs - t.File:0} maps={t.Maps - t.Prefabs:0} sheets={t.Sheets - t.Maps:0} sounds={t.Sounds - t.Sheets:0} tracks={t.Tracks - t.Sounds:0} clips={t.Clips - t.Tracks:0} ")
+              + System.FormattableString.Invariant(
+                $"read={t.Read:0.#} entities={t.Entities:0.#} asked={t.Asked:0.#} assets={now - t.Clips - t.Read - t.Entities - t.Asked:0} total={now:0} bytes={t.Bytes} entities_made={made}"));
+        }
+
+        // Reads a scene's text from the app's files, and every file it must have read before it; then `then`
+        // with the text and the keys of the prefabs read for it. `freshMaps`: the scene's maps from their files again.
+        private static void ReadSceneFromAssets(string assetPath, bool freshMaps, Action<string, List<string>> then, Action? failed)
+        {
+            var times = new LoadTimes { Key = assetPath };
+            _loadTimes = times;
             SFilesystem.LoadFileAsync(assetPath, (path, buffer, status) =>
             {
                 if (status == SFileLoadStatus.Success)
                 {
+                    times.File = times.Now;
+                    times.Bytes = buffer.Length;
                     string json = System.Text.Encoding.UTF8.GetString(buffer);
-                    EventBus.RaiseSceneUnloaded();
-                    ActiveScene ??= new Scene("Untitled");
-                    SceneSerializer.Deserialize(json, ActiveScene);
-                    ActiveScene.FilePath = null; // Loaded from assets, not a file path
-                    ActiveScene.IsDirty = false;
-                    PreloadSceneMeshes();
-                    PreloadSceneMaterials();
-                    EventBus.RaiseSceneLoaded();
-                    UndoStack.Clear();
-                    Logger.Info($"Scene loaded from assets: {assetPath}");
+                    // Files are read asynchronously here, and a scene resolves its prefab instances while it is
+                    // read: the prefabs it names — placed in it, or in a script's field — are read first, and
+                    // the prefabs those hold. A scene that names none goes on at once.
+                    // The sprite sheets the scene and those prefabs name are read next, for the same reason: a
+                    // sprite's frame and an animation's clip are there from the first frame.
+                    // Then the tile maps, and the sheets the maps' tiles come from; then the sounds, the tracks and the clips.
+                    Prefabs.LoadNamedIn(json, loaded => { times.Prefabs = times.Now; TilemapLibrary.LoadNamedIn(TextsOf(json, loaded), maps =>
+                    {
+                        times.Maps = times.Now;
+                        var texts = TextsOf(json, loaded);
+                        texts.AddRange(maps);
+                        // And the race tracks: their roads and walls are made from them when the scene is drawn and played.
+                        SpriteLibrary.LoadNamedIn(texts, () => { times.Sheets = times.Now; Sound.AudioClips.LoadNamedIn(TextsOf(json, loaded),
+                            () => { times.Sounds = times.Now; TrackLibrary.LoadNamedIn(TextsOf(json, loaded), _ =>
+                            {
+                                times.Tracks = times.Now;
+                                // And the animation clips its players name: a clip plays from the game's first frame.
+                                Assets.ClipLibrary.LoadNamedIn(TextsOf(json, loaded), () => Assets.ControllerLibrary.LoadNamedIn(TextsOf(json, loaded), () =>
+                                    // §6: the data assets the scene and its prefabs name: a script's field has its asset from OnStart
+                                    Scripting.DataAssets.LoadNamedIn(TextsOf(json, loaded), () =>
+                                {
+                                    times.Clips = times.Now;            // the clips and the controllers
+                                    then(json, loaded);
+                                })));
+                            }); }); });
+                    }, freshMaps); });
                 }
                 else
                 {
                     Logger.Warning($"Failed to load scene from assets: {assetPath}");
+                    failed?.Invoke();
                 }
             });
 
         }
 
+        // ── A game goes to another scene ─────────────────────────────────────────────────
+
+        private static string? _askedScene;
+        private static bool _readingScene;
+
+        /// <summary>
+        /// A game that plays in an editor went to another scene: the world holds that scene's entities until Stop
+        /// gives back the one that was open. <see cref="SaveScene"/> writes nothing meanwhile.
+        /// </summary>
+        public static bool GameChangedScene { get; private set; }
+
+        /// <summary>
+        /// The scene the game is in, as a key below Assets ("Scenes/Level2.scene.json"); null when nothing plays,
+        /// or when the scene that plays has no file below Assets.
+        /// </summary>
+        public static string? CurrentSceneKey { get; private set; }
+
+        /// <summary>
+        /// How many times the game that plays has gone to another scene: 0 in the scene it started in. A script's
+        /// static fields live on across scenes — and, in an editor, from one Play to the next: a script that
+        /// keeps something in them sets it in OnStart when this is 0.
+        /// </summary>
+        public static int SceneChanges { get; private set; }
+
+        /// <summary>
+        /// Asks for another scene while the game plays (a script's LoadScene). The change is made at the end of the
+        /// frame: the behaviours of the scene that is left get OnDestroy and its bodies are given back, the new
+        /// scene is read with the files it names — its tile maps as their files have them — and its behaviours
+        /// start. Static fields of scripts live on. A key that names no scene is said in the log, and the game
+        /// stays where it is. In an editor, Stop still gives back the scene that was open when Play was pressed.
+        /// </summary>
+        public static void RequestScene(string key)
+        {
+            if (PlayMode == PlayModeState.Stopped) { Logger.Warning($"[SceneManager] LoadScene(\"{key}\"): no game is playing."); return; }
+            _askedScene = key;
+        }
+
+        // ── Scenes added to the one that plays (G4.5) ─────────────────────────────────
+
+        private static readonly Dictionary<string, List<Entity>> _added = new(StringComparer.Ordinal);
+        private static readonly List<(string Key, bool Add)> _addAsked = new();
+        private static readonly HashSet<string> _adding = new(StringComparer.Ordinal);   // a built game's: its files on their way
+
+        /// <summary>
+        /// Asks for a scene to be added to the one that plays (a script's LoadSceneAdditive): at the end of the frame its
+        /// entities come into the world with ids of their own and start as instantiated ones do; the scene that plays keeps
+        /// its settings. In a built game the added scene's files are read first. A scene in already is refused in the log.
+        /// </summary>
+        public static void RequestSceneAdditive(string key)
+        {
+            if (PlayMode == PlayModeState.Stopped) { Logger.Warning($"[SceneManager] LoadSceneAdditive(\"{key}\"): no game is playing."); return; }
+            _addAsked.Add((key, true));
+        }
+
+        /// <summary>Asks for an added scene to be taken out at the end of the frame (a script's UnloadScene): every entity it brought that is still alive is destroyed.</summary>
+        public static void RequestUnloadScene(string key)
+        {
+            if (PlayMode == PlayModeState.Stopped) { Logger.Warning($"[SceneManager] UnloadScene(\"{key}\"): no game is playing."); return; }
+            _addAsked.Add((key, false));
+        }
+
+        /// <summary>The scene is in, added to the one that plays.</summary>
+        public static bool IsSceneLoaded(string key) => _added.ContainsKey(key);
+
+        /// <summary>The scenes added to the one that plays, in no order.</summary>
+        public static IReadOnlyCollection<string> AddedScenes => _added.Keys;
+
+        // The end of a frame: the scenes asked to be added and taken out, in the order asked.
+        private static void AddOrTakeOutIfAsked()
+        {
+            if (_addAsked.Count == 0) return;
+            var asked = _addAsked.ToArray();
+            _addAsked.Clear();
+            foreach (var (key, add) in asked)
+            {
+                if (!add)
+                {
+                    if (!_added.Remove(key, out var brought)) { Logger.Warning($"[SceneManager] UnloadScene: '{key}' is not in."); continue; }
+                    foreach (Entity e in brought) if (e.IsAlive) Destroy(e);
+                    FlushDestroyed();    // gone in the frame that asked, as a Destroy is
+                    Logger.Info($"[SceneManager] '{key}' taken out.");
+                    continue;
+                }
+                if (_added.ContainsKey(key) || _adding.Contains(key)) { Logger.Warning($"[SceneManager] LoadSceneAdditive: '{key}' is in already."); continue; }
+                if (key == CurrentSceneKey) { Logger.Warning($"[SceneManager] LoadSceneAdditive: '{key}' is the scene that plays."); continue; }
+                if (SceneReader != null || ConfigManager.HasProject)
+                {
+                    string? json = SceneReader != null ? SceneReader(key) : ReadProjectScene(key);
+                    if (json == null) { Logger.Error($"[SceneManager] LoadSceneAdditive: there is no scene '{key}' in the project's Assets."); continue; }
+                    TilemapLibrary.LoadNamedIn(new[] { json }, static _ => { }, again: false);
+                    AddScene(key, json);
+                    continue;
+                }
+                // A built game: the scene that plays goes on until the added one's files have arrived.
+                _adding.Add(key);
+                ReadSceneFromAssets(key, false,
+                    (json, loaded) =>
+                    {
+                        _adding.Remove(key);
+                        if (PlayMode == PlayModeState.Stopped) return;
+                        foreach (string prefab in loaded)
+                            if (PrefabLibrary.Get(prefab) is { } p) PreloadPrefabAssets(p);
+                        AddScene(key, json);
+                    },
+                    () =>
+                    {
+                        _adding.Remove(key);
+                        Logger.Error($"[SceneManager] LoadSceneAdditive: there is no scene '{key}' among the game's files.");
+                    });
+            }
+        }
+
+        private static void AddScene(string key, string json)
+        {
+            var created = SceneSerializer.AddScene(json, out string? error);
+            if (error != null) { Logger.Error($"[SceneManager] LoadSceneAdditive: '{key}' {error}"); return; }
+            _added[key] = created;
+            StartEntities(ECS.ECSWorld.Instance, created);
+            Logger.Info($"[SceneManager] '{key}' added: {created.Count} entities.");
+        }
+
+        // Entities that came into the running world (an instance of a prefab, an added scene): their assets asked for,
+        // and while the game plays their bodies, 2D bodies, sounds and scripts started.
+        private static void StartEntities(ECS.ECSWorld world, List<Entity> created)
+        {
+            foreach (Entity e in created) PreloadEntityAssets(world, e);
+            if (PlayMode == PlayModeState.Stopped) return;
+            if (_physics != null)
+            {
+                // In Play's order: every body before the constraints that join them.
+                foreach (Entity e in created) CreateBody(world, e);
+                foreach (Entity e in created) CreateConstraint(world, e);
+                foreach (Entity e in created) CreateCharacter(world, e);
+                foreach (Entity e in created) CreateVehicle(world, e);
+            }
+            foreach (Entity e in created) Physics2D.Physics2DWorld.AddEntity(world, e);
+            foreach (Entity e in created) Sound.Audio.AddEntity(world, e);
+            ScriptSystem.AddEntities(world, created);
+        }
+
+        /// <summary>The end of a frame of play: the change of scene a script asked for. Called by the script system.</summary>
+        internal static void ChangeSceneIfAsked()
+        {
+            AddOrTakeOutIfAsked();
+            if (_askedScene is not { } key || _readingScene || PlayMode == PlayModeState.Stopped) return;
+            _askedScene = null;
+
+            if (SceneReader != null || ConfigManager.HasProject)
+            {
+                // An editor: the project's own file, read at once.
+                string? json = SceneReader != null ? SceneReader(key) : ReadProjectScene(key);
+                if (json == null) { Logger.Error($"[SceneManager] LoadScene: there is no scene '{key}' in the project's Assets."); return; }
+                TilemapLibrary.LoadNamedIn(new[] { json }, static _ => { }, again: true);
+                LeaveScene();
+                EventBus.RaiseSceneUnloaded();
+                SceneSerializer.Deserialize(json, ActiveScene!);
+                PreloadSceneMeshes();
+                PreloadSceneMaterials();
+                EventBus.RaiseSceneLoaded();
+                GameChangedScene = true;
+                EnterScene(key);
+                return;
+            }
+
+            // A built game: the old scene plays on until the new one's files have arrived.
+            _readingScene = true;
+            ReadSceneFromAssets(key, true,
+                (json, loaded) =>
+                {
+                    _readingScene = false;
+                    if (PlayMode == PlayModeState.Stopped) return;
+                    LeaveScene();
+                    Loaded(json, loaded, key);
+                    EnterScene(key);
+                },
+                () =>
+                {
+                    _readingScene = false;
+                    Logger.Error($"[SceneManager] LoadScene: there is no scene '{key}' among the game's files.");
+                });
+        }
+
+        /// <summary>
+        /// Reads a scene's text by its key for <see cref="RequestScene"/>; null when there is none. When set, it
+        /// alone is asked (a test, a tool); otherwise the open project's Assets folder, and without a project the
+        /// app's files as they arrive.
+        /// </summary>
+        public static System.Func<string, string?>? SceneReader { get; set; }
+
+        private static string? ReadProjectScene(string key)
+        {
+            string path = System.IO.Path.Combine(ConfigManager.ProjectFolder!, "Assets", key);
+            try { return System.IO.File.Exists(path) ? System.IO.File.ReadAllText(path) : null; }
+            catch (System.IO.IOException) { return null; }
+        }
+
+        private static void LeaveScene()
+        {
+            _added.Clear();          // the scenes added to the one left go with it
+            _addAsked.Clear();
+            Race.Reset();
+            DriverSystem.Reset();
+            ItemSystem.Reset();
+            WorldParticles.Clear();
+            ScriptSystem.StopAll();
+            GameSystems.StopAll();
+            _destroyQueue.Clear();
+            ShutdownPhysics();
+        }
+
+        private static void EnterScene(string key)
+        {
+            CurrentSceneKey = key;
+            SceneChanges++;
+            ScriptSystem.PopulateFromScene(ECS.ECSWorld.Instance);
+            InitializePhysics();
+            Sound.Audio.StartScene(ECS.ECSWorld.Instance);
+            ScriptSystem.StartAll();
+            GameSystems.StartAll();
+            Logger.Info($"[SceneManager] The game is in '{key}'. {ScriptSystem.Count} script(s) running.");
+        }
+
+        // The scene's text has arrived, and with it every file it must have read before it.
+        private static void Loaded(string json, List<string> loaded, string assetPath)
+        {
+            EventBus.RaiseSceneUnloaded();
+            ActiveScene ??= new Scene("Untitled");
+            double before = _loadTimes?.Now ?? 0;
+            SceneSerializer.Deserialize(json, ActiveScene);
+            double made = _loadTimes?.Now ?? 0;
+            ActiveScene.FilePath = null; // Loaded from assets, not a file path
+            ActiveScene.IsDirty = false;
+            PreloadSceneMeshes();
+            PreloadSceneMaterials();
+            Renderer.Server.GI.Lightmaps.LoadForSceneAsync(assetPath);   // M8a: its bake, when it has one
+            if (_loadTimes is { } t)
+            {
+                t.Read = SceneSerializer.LastReadMs;
+                t.Entities = made - before - t.Read;
+                t.Asked = t.Now - made;
+                t.WaitingForAssets = true;     // the models and textures asked for: TickLoadTimes says when they are all in
+            }
+            // A prefab that only a script places has no entity in the scene yet: its meshes and
+            // materials are asked for now, so Instantiate has them.
+            foreach (string key in loaded)
+                if (PrefabLibrary.Get(key) is { } prefab) PreloadPrefabAssets(prefab);
+            EventBus.RaiseSceneLoaded();
+            UndoStack.Clear();
+            CurrentSceneKey = assetPath;
+            Logger.Info($"Scene loaded from assets: {assetPath}");
+        }
+
+        // The scene's text and the texts of the prefabs read for it.
+        private static List<string> TextsOf(string json, List<string> prefabKeys)
+        {
+            var texts = new List<string> { json };
+            foreach (string key in prefabKeys)
+                if (PrefabLibrary.TextOf(key) is { } text) texts.Add(text);
+            return texts;
+        }
+
         public static void SetPlayMode(PlayModeState state)
         {
             PlayMode = state;
+            // A paused game is silent, and goes on where it was.
+            if (state == PlayModeState.Paused) Sound.Audio.Pause(); else Sound.Audio.Resume();
             EventBus.RaisePlayModeChanged(state);
         }
 
@@ -175,6 +544,19 @@ namespace GameEditor.Framework.Scene
         /// Saves a scene snapshot, populates the ScriptSystem from current entities,
         /// starts all behaviours and transitions to Playing state.
         /// </summary>
+        /// <summary>
+        /// How fast the game's time goes: 1 as the clock, 0.5 half as fast, 0 not at all — a pause screen. It
+        /// scales the time physics moves by, the <c>deltaTime</c> scripts get in OnUpdate and sprite animations;
+        /// scripts still run every frame, buttons are still pressed, sound goes on. It lives across scenes, and is
+        /// 1 again when a game starts. (<see cref="ScriptSystem.UnscaledDeltaTime"/>: the frame's real time.)
+        /// </summary>
+        public static float TimeScale
+        {
+            get => _timeScale;
+            set => _timeScale = float.IsFinite(value) ? Math.Clamp(value, 0f, 100f) : 1f;
+        }
+        private static float _timeScale = 1f;
+
         public static void Play()
         {
             if (PlayMode == PlayModeState.Playing) return;
@@ -187,12 +569,21 @@ namespace GameEditor.Framework.Scene
 
             if (PlayMode == PlayModeState.Stopped)
             {
+                EventBus.RaisePlayStarting();   // what only shows in an editor (an animation preview) goes back first
                 // Snapshot the scene so we can restore it on Stop()
                 if (ActiveScene != null)
                 {
                     _playSnapshot = SceneSerializer.Serialize(ActiveScene);
                     Logger.Info("[SceneManager] Play snapshot saved.");
                 }
+
+                SaveData.Forget();   // the game's saved data is read from its file when the game first asks
+                SceneChanges = 0;
+                TimeScale = 1f;
+
+                // Where the game starts: its scene's key, when the scene is a file of the project (a built game
+                // knows it from the file it read).
+                if (ActiveScene.FilePath is { } file && AssetLibrary.ToAssetsRelativePath(file) is { } startKey) CurrentSceneKey = startKey;
 
                 // Populate script behaviours from current scene entities
                 ScriptSystem.PopulateFromScene(ECS.ECSWorld.Instance);
@@ -201,9 +592,15 @@ namespace GameEditor.Framework.Scene
 
                 // Initialize physics
                 InitializePhysics();
+                Sound.Audio.StartScene(ECS.ECSWorld.Instance);
 
-                // Start all registered behaviours
+                // Start all registered behaviours (they register their tests again: none left from before, G11.6)
+                Diagnostics.Tests.Clear();
+                Determinism.GoldenTests.Clear();
                 ScriptSystem.StartAll();
+                GameSystems.StartAll();    // the game's own systems (GAME_COMPONENTS_SYSTEMS_DESIGN)
+                _fixedAccumulator = 0.0;   // the fixed tick from zero (G10)
+                Time.FixedTime = 0.0;
                 Logger.Info($"[SceneManager] Play started. {ScriptSystem.Count} script(s) running.");
             }
             else if (PlayMode == PlayModeState.Paused)
@@ -230,6 +627,17 @@ namespace GameEditor.Framework.Scene
 
             // Destroy all running scripts
             ScriptSystem.StopAll();
+            GameSystems.StopAll();
+            Race.Reset();
+            DriverSystem.Reset();
+            ItemSystem.Reset();
+            WorldParticles.Clear();
+            _destroyQueue.Clear();   // the whole scene goes back to the snapshot
+            Sound.Audio.StopAll();
+            _askedScene = null;
+            _added.Clear(); _addAsked.Clear(); _adding.Clear();
+            CurrentSceneKey = null;
+            SaveData.Save();         // as when the app quits
 
             // Shutdown physics
             ShutdownPhysics();
@@ -247,8 +655,133 @@ namespace GameEditor.Framework.Scene
                 EventBus.RaiseSceneLoaded();
                 Logger.Info("[SceneManager] Scene restored from play snapshot.");
             }
+            GameChangedScene = false;
 
             UndoStack.Clear();
+        }
+
+        // ── Entities that come and go while the scene runs ───────────────────────────────
+
+        // Entities handed to Destroy, until the end of the frame.
+        private static readonly List<Entity> _destroyQueue = new();
+
+        /// <summary>
+        /// Places an instance of a prefab in the running scene: its entities, their rigid bodies, character
+        /// controllers and vehicles, and their scripts — whose <see cref="GameBehaviour.OnStart"/> runs before
+        /// their first <see cref="GameBehaviour.OnUpdate"/>, at the top of the next frame's script pass.
+        /// <paramref name="position"/> and <paramref name="rotation"/> are the root's: in the world, or under
+        /// <paramref name="parent"/> when one is given. Returns the root, or <see cref="Entity.Null"/> when the
+        /// prefab cannot be loaded (the log says why).
+        /// With a physics backend other than the built-in one the entities get no body.
+        /// </summary>
+        public static Entity Instantiate(Prefab? prefab, Vector3 position, Quaternion rotation, Entity? parent = null)
+        {
+            if (prefab == null)
+            {
+                Logger.Warning("[SceneManager] Instantiate: no prefab (a script's prefab field is empty, or the prefab was not loaded).");
+                return Entity.Null;
+            }
+            var created = new List<Entity>();
+            Entity root = SceneSerializer.InstantiatePrefab(prefab.Key, out string? error, created);
+            if (root.IsNull)
+            {
+                Logger.Warning($"[SceneManager] Instantiate: {error}");
+                return root;
+            }
+
+            var world = ECSWorld.Instance;
+            world.TryGetComponent<Transform>(root, out var tr);
+            tr.Position = position;
+            tr.Rotation = rotation;
+            tr.Parent = parent is { IsNull: false } p && p.IsAlive ? p : null;
+            world.AddComponent(root, tr);
+
+            StartEntities(world, created);
+            return root;
+        }
+
+        /// <summary>
+        /// Takes an entity out of the running scene at the end of the frame, with everything under it: its
+        /// scripts get <see cref="GameBehaviour.OnDestroy"/>, its bodies leave the physics world. Until then the
+        /// entity is alive and updates as before. Works on any entity, placed by <see cref="Instantiate"/> or not.
+        /// </summary>
+        public static void Destroy(Entity entity)
+        {
+            if (entity.IsNull || !entity.IsAlive) return;
+            // Searched by hand: List<Entity>.Contains traps in a web build (see ECSWorld.RemoveChildLink).
+            foreach (Entity queued in _destroyQueue)
+                if (queued == entity) return;
+            _destroyQueue.Add(entity);
+        }
+
+        /// <summary>
+        /// Removes the entities handed to <see cref="Destroy"/>. Called by <see cref="ScriptSystem.UpdateAll"/>
+        /// when the frame's script pass is over.
+        /// </summary>
+        public static void FlushDestroyed()
+        {
+            var world = ECSWorld.Instance;
+            // An OnDestroy may hand over more entities: go on until none is left.
+            while (_destroyQueue.Count > 0)
+            {
+                // Each entity with what is under it, a parent before its children.
+                var doomed = new List<Entity>();
+                var seen = new HashSet<Entity>();
+                foreach (Entity root in _destroyQueue)
+                {
+                    if (!root.IsAlive || !seen.Add(root)) continue;
+                    doomed.Add(root);
+                    for (int i = doomed.Count - 1; i < doomed.Count; i++)
+                        foreach (Entity child in world.GetChildren(doomed[i]))
+                            if (child.IsAlive && seen.Add(child)) doomed.Add(child);
+                }
+                _destroyQueue.Clear();
+                if (doomed.Count == 0) continue;
+
+                foreach (Entity e in doomed) ScriptSystem.RemoveEntity(e);   // while their components are still there
+                DestroyPhysicsOf(world, doomed, seen);   // the 2D bodies too, which need no 3D world
+                foreach (Entity e in doomed)
+                    if (e.IsAlive) world.DestroyEntity(e);                   // the world takes the children with a parent
+            }
+        }
+
+        // Takes the entities' constraints, character controllers, vehicles and bodies out of the physics world.
+        static void DestroyPhysicsOf(ECSWorld world, List<Entity> entities, HashSet<Entity> set)
+        {
+            foreach (Entity e in entities) Physics2D.Physics2DWorld.RemoveEntity(e);
+            if (_physics == null) return;
+            // Constraints first: those on the entities, and those of any entity that hold one of their bodies.
+            bool anyBody = false;
+            foreach (Entity e in entities) anyBody |= _entityToHandle.ContainsKey(e);
+            foreach (Entity e in anyBody ? (IEnumerable<Entity>)world.Entities : entities)
+            {
+                if (!world.TryGetComponent<ConstraintComponent>(e, out var cc) || !cc.RuntimeHandle.IsValid) continue;
+                if (!set.Contains(e) && !set.Contains(cc.BodyA) && !set.Contains(cc.BodyB)) continue;
+                _physics!.DestroyConstraint(cc.RuntimeHandle);
+                cc.RuntimeHandle = ConstraintHandle.Invalid;
+                world.AddComponent(e, cc);
+            }
+
+            foreach (Entity e in entities)
+            {
+                if (_entityToCharHandle.Remove(e, out var character))
+                {
+                    _physics!.DestroyCharacter(character);
+                    _charHandleToEntity.Remove(character.Value);
+                }
+                if (_entityToVehicleHandle.Remove(e, out var vehicle))
+                {
+                    var chassisBody = _physics!.GetVehicleBodyHandle(vehicle);
+                    if (chassisBody.IsValid) _handleToEntity.Remove(chassisBody.Value);
+                    _physics!.DestroyVehicle(vehicle);
+                    _vehicleHandleToEntity.Remove(vehicle.Value);
+                }
+                if (_entityToHandle.Remove(e, out var body))
+                {
+                    _physics!.DestroyBody(body);
+                    _handleToEntity.Remove(body.Value);
+                }
+            }
         }
 
         /// <summary>
@@ -261,35 +794,7 @@ namespace GameEditor.Framework.Scene
         static SceneManager()
         {
             EventBus.ComponentChanged += OnComponentChanged;
-        }
-
-        // ── Path helpers ─────────────────────────────────────────────────────────────────
-
-        /// <summary>
-        /// Normalizes a path to Assets-relative (e.g. "Models/duck.obj").
-        /// Already-relative paths are returned unchanged.
-        /// Absolute paths are stripped at the "/Assets/" marker.
-        /// Returns null if an absolute path has no "/Assets/" component.
-        /// </summary>
-        public static string? ToAssetsRelativePath(string path)
-        {
-            if (!System.IO.Path.IsPathRooted(path)) return path; // already relative
-            const string marker = "/Assets/";
-            string normalised = path.Replace('\\', '/');
-            int idx = normalised.IndexOf(marker, StringComparison.Ordinal);
-            return idx >= 0 ? normalised.Substring(idx + marker.Length) : null;
-        }
-
-        /// <summary>
-        /// Resolves an Assets-relative path to an absolute filesystem path on desktop
-        /// using <see cref="ConfigManager.ProjectFolder"/>. Returns null when no project
-        /// is loaded or when the input is already absolute.
-        /// </summary>
-        private static string? ToAbsoluteDesktopPath(string relPath)
-        {
-            if (System.IO.Path.IsPathRooted(relPath)) return relPath; // already absolute
-            if (!ConfigManager.HasProject) return null;
-            return System.IO.Path.Combine(ConfigManager.ProjectFolder!, "Assets", relPath);
+            AssetLibrary.MeshMaterialFound += BackfillMaterialPath;   // an .obj's own .mtl, found when the mesh was loaded
         }
 
         // ── Event handler ─────────────────────────────────────────────────────────────────
@@ -308,17 +813,17 @@ namespace GameEditor.Framework.Scene
             // `.pbrmat` material assets (Inspector PBR editor output) load via their own path.
             if (mr.MaterialPath.EndsWith(PbrMaterialSerializer.Extension, StringComparison.OrdinalIgnoreCase))
             {
-                string? pbrRel = ToAssetsRelativePath(mr.MaterialPath);
+                string? pbrRel = AssetLibrary.ToAssetsRelativePath(mr.MaterialPath);
                 if (pbrRel == null) { Logger.Warning($"[SceneManager] Cannot resolve material path: '{mr.MaterialPath}'"); return; }
                 if (mr.MaterialPath != pbrRel) { mr.MaterialPath = pbrRel; ECSWorld.Instance.AddComponent(id, mr); }
-                LoadPbrMaterialAsset(pbrRel);
+                AssetLibrary.LoadPbrMaterialAsset(pbrRel);
                 return;
             }
 
             if (!mr.MaterialPath.EndsWith(".mtl", StringComparison.OrdinalIgnoreCase)) return;
 
             // Normalize to Assets-relative so the path is portable across platforms.
-            string? relPath = ToAssetsRelativePath(mr.MaterialPath);
+            string? relPath = AssetLibrary.ToAssetsRelativePath(mr.MaterialPath);
             if (relPath == null)
             {
                 Logger.Warning($"[SceneManager] Cannot resolve material path: '{mr.MaterialPath}'");
@@ -331,37 +836,17 @@ namespace GameEditor.Framework.Scene
                 ECSWorld.Instance.AddComponent(id, mr);
             }
 
-            // The registry key must be just the filename so it matches sub.MaterialKey
-            // ("mtllib#materialName" where mtllib is the OBJ's raw mtllib filename).
-            string mtlFileName = System.IO.Path.GetFileName(relPath);
+            AssetLibrary.LoadMtl(relPath);
+        }
 
-            // Desktop: synchronous load.
-            string? absPath = ToAbsoluteDesktopPath(relPath);
-            if (absPath != null && System.IO.File.Exists(absPath))
-            {
-                string basePath = System.IO.Path.GetDirectoryName(absPath) ?? string.Empty;
-                byte[] bytes    = System.IO.File.ReadAllBytes(absPath);
-                RenderingServer.Materials.LoadMtl(mtlFileName, bytes, basePath, rp =>
-                {
-                    string abs = System.IO.Path.IsPathRooted(rp) ? rp : System.IO.Path.Combine(basePath, rp);
-                    return System.IO.File.Exists(abs) ? System.IO.File.ReadAllBytes(abs) : null;
-                });
-                return;
-            }
-
-            // Web / mobile: async load, then async-load any textures referenced by the MTL.
-            string capturedKey = mtlFileName;
-            string capturedDir = System.IO.Path.GetDirectoryName(relPath)?.Replace('\\', '/') ?? string.Empty;
-            SFilesystem.LoadFileAsync(relPath, (_, buffer, status) =>
-            {
-                if (status == SFileLoadStatus.Success && buffer != null)
-                {
-                    RenderingServer.Materials.LoadMtl(capturedKey, buffer, capturedDir, null);
-                    LoadMaterialTexturesAsync(capturedKey);
-                }
-                else
-                    Logger.Warning($"[SceneManager] Failed to load MTL: '{relPath}'");
-            });
+        /// <summary>
+        /// Loads the meshes and materials the scene's entities name and that are not loaded yet — for entities
+        /// that came into the scene after it was loaded (a prefab instance placed or brought up to date).
+        /// </summary>
+        public static void PreloadSceneAssets()
+        {
+            PreloadSceneMeshes();
+            PreloadSceneMaterials();
         }
 
         // ── Scene material preloading ─────────────────────────────────────────────────────
@@ -375,15 +860,71 @@ namespace GameEditor.Framework.Scene
         private static void PreloadSceneMaterials()
         {
             var world = ECSWorld.Instance;
-            foreach (Entity id in world.Entities)
-            {
-                if (!world.TryGetComponent<MeshRenderer>(id, out var mr)) continue;
-                if (string.IsNullOrEmpty(mr.MaterialPath)) continue;
-                if (!mr.MaterialPath.EndsWith(".mtl", StringComparison.OrdinalIgnoreCase) &&
-                    !mr.MaterialPath.EndsWith(PbrMaterialSerializer.Extension, StringComparison.OrdinalIgnoreCase)) continue;
+            foreach (Entity id in world.Entities) PreloadMaterialOf(world, id);
+        }
 
-                // Reuse the same normalization + load logic as OnComponentChanged.
-                OnComponentChanged(id, nameof(MeshRenderer));
+        private static void PreloadMaterialOf(ECSWorld world, Entity id)
+        {
+            if (!world.TryGetComponent<MeshRenderer>(id, out var mr)) return;
+            if (string.IsNullOrEmpty(mr.MaterialPath)) return;
+
+            // One material of a .mtl, named by the file's name alone ("duck.mtl#Body", as materials were keyed
+            // before): it is the .mtl beside the entity's mesh.
+            int inMtl = mr.MaterialPath.IndexOf(".mtl#", StringComparison.OrdinalIgnoreCase);
+            if (inMtl > 0 && mr.MaterialPath.IndexOf('/') < 0 && !string.IsNullOrEmpty(mr.MeshPath))
+            {
+                string beside = Renderer.Server.Resources.MeshRegistry.MtlKey(mr.MeshPath, mr.MaterialPath);
+                if (beside != mr.MaterialPath)
+                {
+                    mr.MaterialPath = beside;
+                    world.AddComponent(id, mr);
+                }
+            }
+            if (!mr.MaterialPath.EndsWith(".mtl", StringComparison.OrdinalIgnoreCase) &&
+                !mr.MaterialPath.EndsWith(PbrMaterialSerializer.Extension, StringComparison.OrdinalIgnoreCase)) return;
+
+            // Reuse the same normalization + load logic as OnComponentChanged.
+            OnComponentChanged(id, nameof(MeshRenderer));
+        }
+
+        /// <summary>
+        /// Asks for the mesh and the material of an entity that came into the scene while it runs (an instance
+        /// placed by <see cref="Instantiate"/>). What is loaded already is not read again, so placing the
+        /// hundredth bullet costs no file.
+        /// </summary>
+        private static void PreloadEntityAssets(ECSWorld world, Entity id)
+        {
+            PreloadMeshOf(world, id);
+            if (world.TryGetComponent<MeshRenderer>(id, out var mr) && !string.IsNullOrEmpty(mr.MaterialPath) &&
+                mr.MaterialPath.EndsWith(".mtl", StringComparison.OrdinalIgnoreCase) &&
+                RenderingServer.Materials.GetFirstIdByMtlFile(mr.MaterialPath) != 0) return;   // that .mtl is loaded
+            PreloadMaterialOf(world, id);
+        }
+
+        /// <summary>
+        /// Asks for the meshes and materials a prefab's entities name, without placing it — so that a later
+        /// <see cref="Instantiate"/> finds them loaded (on the web and on phones files arrive some frames
+        /// after they are asked for).
+        /// </summary>
+        internal static void PreloadPrefabAssets(Prefab prefab)
+        {
+            foreach (PrefabEntity entity in prefab.Entities)
+            {
+                if (entity.Components.ValueKind != System.Text.Json.JsonValueKind.Object) continue;
+                if (!entity.Components.TryGetProperty("MeshRenderer", out var mr) || mr.ValueKind != System.Text.Json.JsonValueKind.Object) continue;
+
+                if (mr.TryGetProperty("Path", out var pathEl) && pathEl.GetString() is { Length: > 0 } mesh &&
+                    !GameEditor.Framework.Renderer.Server.Resources.MeshRegistry.IsMadeInCode(mesh) &&
+                    AssetLibrary.ToAssetsRelativePath(mesh) is { } meshRel)
+                    AssetLibrary.Mesh(meshRel);
+
+                if (mr.TryGetProperty("Mat", out var matEl) && matEl.GetString() is { Length: > 0 } material &&
+                    AssetLibrary.ToAssetsRelativePath(material) is { } materialRel)
+                {
+                    if (materialRel.EndsWith(PbrMaterialSerializer.Extension, StringComparison.OrdinalIgnoreCase)) AssetLibrary.LoadPbrMaterialAsset(materialRel);
+                    else if (materialRel.EndsWith(".mtl", StringComparison.OrdinalIgnoreCase) &&
+                             RenderingServer.Materials.GetFirstIdByMtlFile(materialRel) == 0) AssetLibrary.LoadMtl(materialRel);
+                }
             }
         }
 
@@ -392,75 +933,7 @@ namespace GameEditor.Framework.Scene
         private static void PreloadSceneMeshes()
         {
             var world = ECSWorld.Instance;
-            foreach (Entity id in world.Entities)
-            {
-                if (!world.TryGetComponent<MeshRenderer>(id, out var mr)) continue;
-                if (string.IsNullOrEmpty(mr.MeshPath)) continue;
-                if (mr.MeshPath.StartsWith("prim:", StringComparison.Ordinal)) continue;
-
-                // Normalize to Assets-relative so the stored path is portable.
-                string? relPath = ToAssetsRelativePath(mr.MeshPath);
-                if (relPath == null)
-                {
-                    Logger.Warning($"[SceneManager] Cannot resolve mesh path: '{mr.MeshPath}'");
-                    continue;
-                }
-
-                if (mr.MeshPath != relPath)
-                {
-                    mr.MeshPath = relPath;
-                    world.AddComponent(id, mr);
-                }
-
-                string path = relPath;
-                if (RenderingServer.Meshes.GetByPath(path) != null) continue;
-
-                // glTF/GLB resource key ("<file>.glb#m{i}p{j}"): re-register the file's meshes,
-                // materials, and textures (NOT entities — those are already deserialized). One
-                // preload per unique file covers every primitive it references.
-                int hashIdx = path.IndexOf('#');
-                if (hashIdx > 0)
-                {
-                    string gltfFile = path.Substring(0, hashIdx);
-                    if (gltfFile.EndsWith(".glb", StringComparison.OrdinalIgnoreCase) ||
-                        gltfFile.EndsWith(".gltf", StringComparison.OrdinalIgnoreCase))
-                    {
-                        if (_pendingGltfPreloads.Add(gltfFile))
-                        {
-                            string captured = gltfFile;
-                            RenderingServer.PreloadGltfAsync(captured, () => _pendingGltfPreloads.Remove(captured));
-                        }
-                        continue;
-                    }
-                }
-
-                if (_pendingMeshLoads.Contains(path)) continue;
-
-                // Try desktop sync path first (resolves relative → absolute via ProjectFolder).
-                string? absPath = ToAbsoluteDesktopPath(path);
-                if (absPath != null && System.IO.File.Exists(absPath))
-                {
-                    RenderingServer.Meshes.Load(path, System.IO.File.ReadAllBytes(absPath));
-                    TryLoadMeshMtlDesktop(path);
-                }
-                else
-                {
-                    // Web / mobile: async load using the Assets-relative path.
-                    _pendingMeshLoads.Add(path);
-                    string captured = path;
-                    SFilesystem.LoadFileAsync(path, (_, buffer, status) =>
-                    {
-                        _pendingMeshLoads.Remove(captured);
-                        if (status == SFileLoadStatus.Success && buffer != null)
-                        {
-                            RenderingServer.Meshes.Load(captured, buffer);
-                            TryLoadMeshMtlAsync(captured);
-                        }
-                        else
-                            Logger.Warning($"[SceneManager] Failed to load mesh: '{captured}'");
-                    });
-                }
-            }
+            foreach (Entity id in world.Entities) PreloadMeshOf(world, id);
 
             // Skinned characters: re-import each referenced glTF once so SkinnedCharacterRegistry is
             // repopulated on a cold scene load (the deserialized SkinnedMeshRenderer entities resolve
@@ -477,77 +950,38 @@ namespace GameEditor.Framework.Scene
                 // repopulates ALL of that file's character entries (every skin).
                 int hash = charKey.IndexOf('#');
                 string file = hash > 0 ? charKey.Substring(0, hash) : charKey;
-                if (!_pendingGltfPreloads.Add(file)) continue;
-                string captured = file;
-                RenderingServer.PreloadGltfAsync(captured, () => _pendingGltfPreloads.Remove(captured));
+                AssetLibrary.Gltf(file);
             }
         }
 
-        /// <summary>
-        /// After an OBJ mesh has been loaded into MeshRegistry, load its co-located .mtl.
-        /// Selects sync (desktop) or async (web/mobile) path automatically.
-        /// <paramref name="meshRelPath"/> must be Assets-relative (e.g. "Models/duck.obj").
-        /// </summary>
-        public static void TryLoadMeshMtl(string meshRelPath)
+        /// <summary>Asks for the mesh an entity's MeshRenderer names, when it is a file that is not loaded yet.</summary>
+        private static void PreloadMeshOf(ECSWorld world, Entity id)
         {
-            string? absPath = ToAbsoluteDesktopPath(meshRelPath);
-            if (absPath != null && System.IO.File.Exists(absPath))
-                TryLoadMeshMtlDesktop(meshRelPath);
-            else
-                TryLoadMeshMtlAsync(meshRelPath);
-        }
+            if (!world.TryGetComponent<MeshRenderer>(id, out var mr)) return;
+            // Phase H E6: the meshes of its LOD levels too (another model's file is loaded as its own is).
+            if (world.TryGetComponent<GameEditor.Framework.Renderer.Server.Lod.LodGroup>(id, out var lods) && lods.Levels != null)
+                foreach (var level in lods.Levels)
+                    if (level.Mesh is { Length: > 0 } lm && !GameEditor.Framework.Renderer.Server.Resources.MeshRegistry.IsMadeInCode(lm)
+                        && AssetLibrary.ToAssetsRelativePath(lm.Split('#')[0]) is { } lrel)
+                        AssetLibrary.Mesh(lrel);
+            if (string.IsNullOrEmpty(mr.MeshPath)) return;
+            if (GameEditor.Framework.Renderer.Server.Resources.MeshRegistry.IsMadeInCode(mr.MeshPath)) return;
 
-        /// <summary>
-        /// After an OBJ mesh has been loaded, load its co-located .mtl file synchronously.
-        /// <paramref name="meshRelPath"/> is Assets-relative (e.g. "Models/duck.obj").
-        /// </summary>
-        private static void TryLoadMeshMtlDesktop(string meshRelPath)
-        {
-            var meshRes = RenderingServer.Meshes.GetByPath(meshRelPath);
-            if (meshRes == null || string.IsNullOrEmpty(meshRes.MtlLib)) return;
-
-            string meshDir    = System.IO.Path.GetDirectoryName(meshRelPath)?.Replace('\\', '/') ?? string.Empty;
-            string mtlRelPath = string.IsNullOrEmpty(meshDir) ? meshRes.MtlLib : meshDir + "/" + meshRes.MtlLib;
-            string? mtlAbs    = ToAbsoluteDesktopPath(mtlRelPath);
-            if (mtlAbs == null || !System.IO.File.Exists(mtlAbs)) return;
-
-            string basePath = System.IO.Path.GetDirectoryName(mtlAbs) ?? string.Empty;
-            byte[] bytes    = System.IO.File.ReadAllBytes(mtlAbs);
-            RenderingServer.Materials.LoadMtl(meshRes.MtlLib, bytes, basePath, relPath =>
+            // Normalize to Assets-relative so the stored path is portable.
+            string? relPath = AssetLibrary.ToAssetsRelativePath(mr.MeshPath);
+            if (relPath == null)
             {
-                string abs = System.IO.Path.IsPathRooted(relPath) ? relPath : System.IO.Path.Combine(basePath, relPath);
-                return System.IO.File.Exists(abs) ? System.IO.File.ReadAllBytes(abs) : null;
-            });
-            BackfillMaterialPath(meshRelPath, mtlRelPath);
-        }
+                Logger.Warning($"[SceneManager] Cannot resolve mesh path: '{mr.MeshPath}'");
+                return;
+            }
 
-        /// <summary>
-        /// After an OBJ mesh has been loaded async, load its co-located .mtl file async.
-        /// <paramref name="meshRelPath"/> is Assets-relative (e.g. "Models/duck.obj").
-        /// Textures fall back to placeholders on web; material colors and shininess apply.
-        /// </summary>
-        private static void TryLoadMeshMtlAsync(string meshRelPath)
-        {
-            var meshRes = RenderingServer.Meshes.GetByPath(meshRelPath);
-            if (meshRes == null || string.IsNullOrEmpty(meshRes.MtlLib)) return;
-
-            string meshDir    = System.IO.Path.GetDirectoryName(meshRelPath)?.Replace('\\', '/') ?? string.Empty;
-            string mtlRelPath = string.IsNullOrEmpty(meshDir) ? meshRes.MtlLib : meshDir + "/" + meshRes.MtlLib;
-            string capturedKey          = meshRes.MtlLib;
-            string capturedDir          = meshDir;
-            string capturedMeshRelPath  = meshRelPath;
-            string capturedMtlRelPath   = mtlRelPath;
-            SFilesystem.LoadFileAsync(mtlRelPath, (_, buffer, status) =>
+            if (mr.MeshPath != relPath)
             {
-                if (status == SFileLoadStatus.Success && buffer != null)
-                {
-                    RenderingServer.Materials.LoadMtl(capturedKey, buffer, capturedDir, null);
-                    LoadMaterialTexturesAsync(capturedKey);
-                    BackfillMaterialPath(capturedMeshRelPath, capturedMtlRelPath);
-                }
-                else
-                    Logger.Warning($"[SceneManager] Failed to load MTL: '{mtlRelPath}'");
-            });
+                mr.MeshPath = relPath;
+                world.AddComponent(id, mr);
+            }
+
+            AssetLibrary.Mesh(relPath);
         }
 
         /// <summary>
@@ -569,209 +1003,172 @@ namespace GameEditor.Framework.Scene
         }
 
         /// <summary>
-        /// After materials have been registered for <paramref name="mtlKey"/>, async-load every
-        /// texture path they reference via SFilesystem and patch the GPU views on arrival.
+        /// The view and projection matrices of a camera entity for a picture of <paramref name="width"/> ×
+        /// <paramref name="height"/> pixels — the one place a camera is read: a game, an editor's Game view and its
+        /// camera preview all ask here. A camera looks along its +Z with its +Y up; an orthographic one shows
+        /// <see cref="CameraComponent.OrthoSize"/> world units above and below its centre. A camera that is a
+        /// child follows its parents.
         /// </summary>
-        private static void LoadMaterialTexturesAsync(string mtlKey)
+        public static void GetCameraMatrices(ECSWorld world, in Transform tr, in CameraComponent cam, int width, int height,
+                                             out Matrix4x4 view, out Matrix4x4 proj, out Vector3 eyePos)
         {
-            var texPaths = RenderingServer.Materials.GetTexturePaths(mtlKey);
-            foreach (string texPath in texPaths)
+            Vector3 forward, up;
+            if (tr.Parent.HasValue)
             {
-                string captured = texPath;
-                SFilesystem.LoadFileAsync(texPath, (_, buffer, status) =>
-                {
-                    if (status == SFileLoadStatus.Success && buffer != null)
-                        RenderingServer.Materials.ApplyTextureBytes(captured, buffer);
-                    else
-                        Logger.Warning($"[SceneManager] Failed to load texture: '{captured}'");
-                });
+                Matrix4x4 m = Transform.GetWorldMatrix(world, tr);
+                eyePos  = m.Translation;
+                forward = Vector3.Normalize(new Vector3(m.M31, m.M32, m.M33));
+                up      = Vector3.Normalize(new Vector3(m.M21, m.M22, m.M23));
+            }
+            else
+            {
+                Matrix4x4 rotMat = Matrix4x4.CreateFromQuaternion(tr.Rotation);
+                eyePos  = tr.Position;
+                forward = new Vector3(rotMat.M31, rotMat.M32, rotMat.M33);
+                up      = new Vector3(rotMat.M21, rotMat.M22, rotMat.M23);
+            }
+            view = Matrix4x4.CreateLookAt(eyePos, eyePos + forward, up);
+
+            float aspect = (float)width / height;
+            if (cam.IsOrthographic)
+            {
+                float orthoH = MathF.Max(0.01f, cam.OrthoSize > 0f ? cam.OrthoSize : 5f);
+                float orthoW = orthoH * aspect;
+                proj = Matrix4x4.CreateOrthographicOffCenter(-orthoW, orthoW, -orthoH, orthoH, cam.NearZ, cam.FarZ);
+            }
+            else
+            {
+                float fov = MathF.Max(1f, cam.Fov) * MathF.PI / 180f;
+                proj = Matrix4x4.CreatePerspectiveFieldOfView(fov, aspect, cam.NearZ, cam.FarZ);
             }
         }
 
         /// <summary>
-        /// Load the image at <paramref name="uiPath"/> and assign it to a PBR texture
-        /// <paramref name="slot"/> of the live material registered under <paramref name="materialKey"/>.
-        /// An empty path clears the slot. Desktop reads synchronously; web/mobile load async via
-        /// SFilesystem. Used by the Inspector's PBR material editor.
+        /// The scene's main camera — the first active entity, in scene order, whose camera is marked main — and
+        /// its matrices for a picture of the given size. False when there is none.
         /// </summary>
-        public static void ApplyPbrMaterialTexture(
-            string materialKey, MaterialRegistry.PbrTextureSlot slot, string? uiPath)
+        public static bool GetMainCamera(int width, int height, out Matrix4x4 view, out Matrix4x4 proj,
+                                         out CameraComponent camera, out Vector3 eyePos)
         {
-            if (RenderingServer.Materials.GetByKey(materialKey) is not PbrMaterial mat) return;
-
-            string trimmed = uiPath?.Trim() ?? string.Empty;
-            if (trimmed.Length == 0)
-            {
-                RenderingServer.Materials.ClearPbrTexture(mat, slot);
-                return;
-            }
-
-            // Normalize to an Assets-relative key so the cache entry is portable across platforms.
-            string rel = ToAssetsRelativePath(trimmed) ?? trimmed;
-
-            // Desktop: synchronous load.
-            string? absPath = ToAbsoluteDesktopPath(rel);
-            if (absPath != null && System.IO.File.Exists(absPath))
-            {
-                RenderingServer.Materials.LoadPbrTexture(mat, slot, rel, System.IO.File.ReadAllBytes(absPath));
-                return;
-            }
-
-            // Web / mobile: async load.
-            string capturedKey = materialKey;
-            SFilesystem.LoadFileAsync(rel, (_, buffer, status) =>
-            {
-                if (status == SFileLoadStatus.Success && buffer != null)
-                {
-                    if (RenderingServer.Materials.GetByKey(capturedKey) is PbrMaterial m)
-                        RenderingServer.Materials.LoadPbrTexture(m, slot, rel, buffer);
-                }
-                else
-                    Logger.Warning($"[SceneManager] Failed to load PBR texture: '{rel}'");
-            });
-        }
-
-        // ── .pbrmat material assets ─────────────────────────────────────────────────────────
-
-        /// <summary>
-        /// Load a <c>.pbrmat</c> material asset, register it under its Assets-relative key
-        /// (= <see cref="MeshRenderer.MaterialPath"/>), and load each referenced texture map.
-        /// No-op when the material is already registered (keeps in-memory edits/views). Desktop
-        /// reads synchronously; web/mobile load async via SFilesystem.
-        /// </summary>
-        public static void LoadPbrMaterialAsset(string relPath)
-        {
-            string key = relPath.Replace('\\', '/');
-            if (RenderingServer.Materials.GetByKey(key) is PbrMaterial) return; // already loaded this session
-
-            string? absPath = ToAbsoluteDesktopPath(relPath);
-            if (absPath != null && System.IO.File.Exists(absPath))
-            {
-                RegisterAndLoadPbr(key, System.IO.File.ReadAllBytes(absPath));
-                return;
-            }
-
-            SFilesystem.LoadFileAsync(relPath, (_, buffer, status) =>
-            {
-                if (status == SFileLoadStatus.Success && buffer != null) RegisterAndLoadPbr(key, buffer);
-                else Logger.Warning($"[SceneManager] Failed to load .pbrmat: '{relPath}'");
-            });
-        }
-
-        private static void RegisterAndLoadPbr(string key, byte[] json)
-        {
-            string name = System.IO.Path.GetFileNameWithoutExtension(key);
-            PbrMaterial mat = PbrMaterialSerializer.Deserialize(json, name);
-            RenderingServer.Materials.RegisterOrReplacePbr(key, mat);
-
-            ApplyMapIfSet(MaterialRegistry.PbrTextureSlot.BaseColor,         mat.BaseColorMapPath);
-            ApplyMapIfSet(MaterialRegistry.PbrTextureSlot.MetallicRoughness, mat.MetallicRoughnessMapPath);
-            ApplyMapIfSet(MaterialRegistry.PbrTextureSlot.Normal,            mat.NormalMapPath);
-            ApplyMapIfSet(MaterialRegistry.PbrTextureSlot.Occlusion,         mat.OcclusionMapPath);
-            ApplyMapIfSet(MaterialRegistry.PbrTextureSlot.Emissive,          mat.EmissiveMapPath);
-
-            void ApplyMapIfSet(MaterialRegistry.PbrTextureSlot slot, string? p)
-            {
-                if (!string.IsNullOrEmpty(p)) ApplyPbrMaterialTexture(key, slot, p);
-            }
-        }
-
-        /// <summary>
-        /// Write <paramref name="mat"/> to a new <c>Assets/Materials/&lt;name&gt;.pbrmat</c>
-        /// (deduped), register it under the resulting Assets-relative key, and return that key.
-        /// Editor-only (desktop authoring); returns null with no project or on write failure.
-        /// </summary>
-        public static string? SaveNewPbrMaterialAsset(PbrMaterial mat, string preferredName)
-        {
-            if (!ConfigManager.HasProject) return null;
-            string matsDirAbs = System.IO.Path.Combine(ConfigManager.ProjectFolder!, "Assets", "Materials");
-            try { SokolFile.EnsureDirectory(matsDirAbs); } catch { }
-
-            string baseName = SanitizeFileName(string.IsNullOrWhiteSpace(preferredName) ? "Material" : preferredName);
-            string fileName = baseName;
-            string absPath  = System.IO.Path.Combine(matsDirAbs, fileName + PbrMaterialSerializer.Extension);
-            int n = 1;
-            while (System.IO.File.Exists(absPath))
-            {
-                fileName = $"{baseName}_{n++}";
-                absPath  = System.IO.Path.Combine(matsDirAbs, fileName + PbrMaterialSerializer.Extension);
-            }
-
-            mat.Name = fileName;
-            string relKey = $"Materials/{fileName}{PbrMaterialSerializer.Extension}";
-            try { System.IO.File.WriteAllText(absPath, PbrMaterialSerializer.Serialize(mat)); }
-            catch (Exception ex) { Logger.Warning($"[SceneManager] Failed to write .pbrmat: {ex.Message}"); return null; }
-
-            RenderingServer.Materials.RegisterOrReplacePbr(relKey, mat);
-            return relKey;
-        }
-
-        /// <summary>Re-serialize an already file-backed material to its <c>.pbrmat</c> (auto-save on edit). Desktop-only.</summary>
-        public static void SavePbrMaterialAsset(string relKey, PbrMaterial mat)
-        {
-            string? absPath = ToAbsoluteDesktopPath(relKey);
-            if (absPath == null) return; // web/mobile bundle is read-only
-            try
-            {
-                string? dir = System.IO.Path.GetDirectoryName(absPath);
-                if (dir != null) SokolFile.EnsureDirectory(dir);
-                System.IO.File.WriteAllText(absPath, PbrMaterialSerializer.Serialize(mat));
-            }
-            catch (Exception ex) { Logger.Warning($"[SceneManager] Failed to save .pbrmat '{relKey}': {ex.Message}"); }
-        }
-
-        private static string SanitizeFileName(string name)
-        {
-            char[] invalid = System.IO.Path.GetInvalidFileNameChars();
-            var sb = new System.Text.StringBuilder(name.Length);
-            foreach (char c in name)
-                sb.Append(System.Array.IndexOf(invalid, c) >= 0 ? '_' : c);
-            return sb.ToString();
-        }
-
-        public static bool GetMainCameraMatrices(int width, int height,out Matrix4x4 viewProj, out Vector3 eyePos)
-        {
-            viewProj = Matrix4x4.Identity;
+            view = proj = Matrix4x4.Identity;
+            camera = default;
             eyePos = Vector3.Zero;
             if (width <= 0 || height <= 0) return false;
 
             var world = ECSWorld.Instance;
-            foreach (var row in world.Query<CameraComponent, Transform>()
-                                     .Enumerate<CameraComponent, Transform>())
+            foreach (Entity id in world.Entities)
             {
-                ref readonly var cam = ref row.Item1.Value;
-                if (!cam.IsMain) continue;
+                if (!world.TryGetComponent<CameraComponent>(id, out var cam) || !cam.IsMain) continue;
+                if (world.TryGetComponent<ActiveFlag>(id, out var af) && !af.Active) continue;
                 if (cam.NearZ <= 0f || cam.FarZ <= cam.NearZ) continue; // skip degenerate projection
-                ref readonly var tr = ref row.Item2.Value;
-
-                Matrix4x4 rotMat = Matrix4x4.CreateFromQuaternion(tr.Rotation);
-
-                // Use the rotation matrix's +Z column as forward (matches gizmo convention)
-                Vector3 forward = new Vector3(rotMat.M31, rotMat.M32, rotMat.M33);
-                Vector3 up = new Vector3(rotMat.M21, rotMat.M22, rotMat.M23);
-
-                eyePos = tr.Position;
-                Matrix4x4 view = Matrix4x4.CreateLookAt(eyePos, eyePos + forward, up);
-                Matrix4x4 proj;
-                if (cam.IsOrthographic)
-                {
-                    float orthoH = MathF.Max(0.01f, cam.OrthoSize > 0f ? cam.OrthoSize : 5f);
-                    float orthoW = orthoH * ((float)width / height);
-                    proj = Matrix4x4.CreateOrthographicOffCenter(-orthoW, orthoW, -orthoH, orthoH, cam.NearZ, cam.FarZ);
-                }
-                else
-                {
-                    float fov = MathF.Max(1f, cam.Fov) * MathF.PI / 180f;
-                    proj = Matrix4x4.CreatePerspectiveFieldOfView(fov, (float)width / height, cam.NearZ, cam.FarZ);
-                }
-                viewProj = view * proj;
+                if (!world.TryGetComponent<Transform>(id, out var tr)) continue;
+                GetCameraMatrices(world, tr, cam, width, height, out view, out proj, out eyePos);
+                camera = cam;
                 return true;
             }
             return false;
         }
 
+        /// <summary>
+        /// The world point the main camera shows at a pixel of the game's picture (x to the right, y down, as
+        /// pointer positions are given), on the plane z = <paramref name="z"/>. With no camera, or a camera that
+        /// looks along that plane, the point is (0, 0, z).
+        /// </summary>
+        public static Vector3 ScreenToWorld(Vector2 screen, float z = 0f)
+        {
+            Vector2 size = Input.InputManager.ScreenSize;
+            if (!GetMainCamera((int)size.X, (int)size.Y, out Matrix4x4 view, out Matrix4x4 proj, out _, out _)
+                || !Matrix4x4.Invert(view * proj, out Matrix4x4 inverse)) return new Vector3(0f, 0f, z);
+            float x = screen.X / size.X * 2f - 1f, y = 1f - screen.Y / size.Y * 2f;
+            Vector4 near = Vector4.Transform(new Vector4(x, y, 0f, 1f), inverse), far = Vector4.Transform(new Vector4(x, y, 1f, 1f), inverse);
+            Vector3 from = new Vector3(near.X, near.Y, near.Z) / near.W, to = new Vector3(far.X, far.Y, far.Z) / far.W;
+            float along = to.Z - from.Z;
+            if (MathF.Abs(along) < 1e-9f) return new Vector3(0f, 0f, z);
+            return from + (to - from) * ((z - from.Z) / along);
+        }
+
+        public static bool GetMainCameraMatrices(int width, int height,out Matrix4x4 viewProj, out Vector3 eyePos)
+        {
+            bool found = GetMainCamera(width, height, out var view, out var proj, out _, out eyePos);
+            viewProj = found ? view * proj : Matrix4x4.Identity;
+            return found;
+        }
+
+        // The profiler's samples (G11.3).
+        private static readonly int _profFixed = Profiler.Id("Scripts.FixedUpdate", Profiler.Category.Scripts);
+        private static readonly int _profPhysics = Profiler.Id("Physics", Profiler.Category.Physics);
+        private static readonly int _profParticles = Profiler.Id("Particles", Profiler.Category.Others);
+
+        // The fixed tick (G10): the game's time not yet given to OnFixedUpdate.
+        private static double _fixedAccumulator;
+
+        /// <summary>The fixed ticks the game's time has passed this frame (at most Time.MaximumFixedSteps; none while it
+        /// stands): ScriptSystem.FixedUpdateAll for each.</summary>
+        private static void FixedTick(float deltaTime)
+        {
+            if (PlayMode != PlayModeState.Playing) return;
+            _fixedAccumulator += Math.Max(0.0, (double)deltaTime * TimeScale);
+            float step = Time.FixedDeltaTime;
+            int n = 0;
+            while (_fixedAccumulator >= step && n < Time.MaximumFixedSteps)
+            {
+                Profiler.Begin(_profFixed);
+                ScriptSystem.FixedUpdateAll();
+                Profiler.End();
+                Time.FixedTime += step;
+                _fixedAccumulator -= step;
+                n++;
+            }
+            if (n == Time.MaximumFixedSteps && _fixedAccumulator >= step) _fixedAccumulator = 0.0;   // too far behind: let it go
+        }
+
         public static void UpdatePhysics(float deltaTime)
         {
+            FixedTick(deltaTime);   // the fixed ticks first, as the reference editor orders them
+            Profiler.Begin(_profPhysics);
+            StepWorlds(deltaTime);
+            Profiler.End();
+        }
+
+        /// <summary>
+        /// After the scripts' OnUpdate (the reference editor's order: physics, the scripts, then the particles): the particles
+        /// with the game's time - in a 2D game too, held while it stands - so that an emitter a script moved this frame emits
+        /// from where it is now, at the speed it moved this frame; and the shader graphs' Time node (G8.10). Called by every
+        /// frame loop right after ScriptSystem.UpdateAll.
+        /// </summary>
+        public static void UpdateAfterScripts(float deltaTime)
+        {
+            if (PlayMode != PlayModeState.Playing) return;
+            GameSystems.UpdateAll(MathF.Max(0f, deltaTime * TimeScale));   // the game's own systems, after its scripts
+            Profiler.Begin(_profParticles);
+            WorldParticles.Step(ECSWorld.Instance, MathF.Max(0f, deltaTime * TimeScale));
+            Profiler.End();
+            Renderer.Server.Materials.Graph.GraphClock.Advance(deltaTime * TimeScale);
+        }
+
+        /// <summary>One frame of play, in the reference editor's order: the fixed ticks and physics, the scripts' OnUpdate
+        /// (and OnLateUpdate), then the particles and what follows them. Every frame loop calls this (the game's, the editor's
+        /// Play, the automation's stepped frames).</summary>
+        public static void PlayFrame(float deltaTime)
+        {
+            UpdatePhysics(deltaTime);
+            Scripting.ScriptSystem.UpdateAll(deltaTime);
+            UpdateAfterScripts(deltaTime);
+        }
+
+        private static void StepWorlds(float deltaTime)
+        {
+            // A game that slowed its time, or stopped it (a pause screen): the worlds move as much.
+            deltaTime *= TimeScale;
+            if (deltaTime <= 0f) return;
+            if (PlayMode == PlayModeState.Playing) Physics2D.Physics2DWorld.Step(ECSWorld.Instance, deltaTime);
+
+            if (_simulator != null)
+            {
+                if (PlayMode == PlayModeState.Playing) _simulator.Step(deltaTime);
+                return;
+            }
+
             if (_physics == null || PlayMode != PlayModeState.Playing) return;
 
             var world = ECSWorld.Instance;
@@ -839,9 +1236,20 @@ namespace GameEditor.Framework.Scene
                 if (wf.VehicleEntity.IsNull) continue;
                 var wm = GetWheelWorldTransform(wf.VehicleEntity, wf.WheelIndex);
                 ref var wfTr = ref row.Item2.Value;
-                wfTr.Position = new Vector3(wm.M41, wm.M42, wm.M43);
-                wfTr.Rotation = Quaternion.CreateFromRotationMatrix(wm);
+                // Jolt's wheel is world-space: a wheel model under its car (a child) gets it in its parent's space.
+                var wheelWorldRot = Quaternion.CreateFromRotationMatrix(wm);
+                if (wf.AxleX) wheelWorldRot *= AxleXTurn;            // the model's X axle onto Jolt's wheel axle
+                var (wheelPos, wheelRot) = WorldToLocalTransform(world, wfTr.Parent, new Vector3(wm.M41, wm.M42, wm.M43), wheelWorldRot);
+                wfTr.Position = wheelPos;
+                wfTr.Rotation = wheelRot;
             }
+
+            // The race's HUD, if the scene has one (the race itself moves in the fixed steps, StepKarts).
+            Race.Update(deltaTime);
+            // A camera that follows a kart: after the karts moved this frame.
+            ChaseCameraSystem.Update(deltaTime);
+            // A third-person camera (Phase H E3): after its target moved this frame.
+            FollowCameraSystem.Update(deltaTime);
         }
 
         public static bool Raycast(Vector3 origin, Vector3 direction, float maxDistance, out Entity hitEntity, out RaycastHit hit)
@@ -854,19 +1262,24 @@ namespace GameEditor.Framework.Scene
             return _handleToEntity.TryGetValue(hit.Body.Value, out hitEntity);
         }
 
+        // The calls below act on the entity's body, whichever kind it has. For a 2D body x and y are used, and z of
+        // a torque or an angular velocity (the turn about z).
+
         public static bool TryGetLinearVelocity(Entity entity, out Vector3 velocity)
         {
             velocity = Vector3.Zero;
+            if (Physics2D.Physics2DWorld.TryGetLinearVelocity(entity, out Vector2 flat)) { velocity = new Vector3(flat, 0f); return true; }
             if (_physics == null) return false;
-            if (!_entityToHandle.TryGetValue(entity, out var handle)) return false;
+            if (!BodyOf(entity, out var handle)) return false;
             velocity = _physics.GetLinearVelocity(handle);
             return true;
         }
 
         public static bool SetLinearVelocity(Entity entity, Vector3 velocity)
         {
+            if (Physics2D.Physics2DWorld.SetLinearVelocity(entity, new Vector2(velocity.X, velocity.Y))) return true;
             if (_physics == null) return false;
-            if (!_entityToHandle.TryGetValue(entity, out var handle)) return false;
+            if (!BodyOf(entity, out var handle)) return false;
             _physics.SetLinearVelocity(handle, velocity);
             return true;
         }
@@ -874,40 +1287,45 @@ namespace GameEditor.Framework.Scene
         public static bool TryGetAngularVelocity(Entity entity, out Vector3 velocity)
         {
             velocity = Vector3.Zero;
+            if (Physics2D.Physics2DWorld.TryGetAngularVelocity(entity, out float turn)) { velocity = new Vector3(0f, 0f, turn); return true; }
             if (_physics == null) return false;
-            if (!_entityToHandle.TryGetValue(entity, out var handle)) return false;
+            if (!BodyOf(entity, out var handle)) return false;
             velocity = _physics.GetAngularVelocity(handle);
             return true;
         }
 
         public static bool SetAngularVelocity(Entity entity, Vector3 velocity)
         {
+            if (Physics2D.Physics2DWorld.SetAngularVelocity(entity, velocity.Z)) return true;
             if (_physics == null) return false;
-            if (!_entityToHandle.TryGetValue(entity, out var handle)) return false;
+            if (!BodyOf(entity, out var handle)) return false;
             _physics.SetAngularVelocity(handle, velocity);
             return true;
         }
 
         public static bool AddForce(Entity entity, Vector3 force)
         {
+            if (Physics2D.Physics2DWorld.AddForce(entity, new Vector2(force.X, force.Y))) return true;
             if (_physics == null) return false;
-            if (!_entityToHandle.TryGetValue(entity, out var handle)) return false;
+            if (!BodyOf(entity, out var handle)) return false;      // a vehicle: its chassis
             _physics.AddForce(handle, force);
             return true;
         }
 
         public static bool AddImpulse(Entity entity, Vector3 impulse)
         {
+            if (Physics2D.Physics2DWorld.AddImpulse(entity, new Vector2(impulse.X, impulse.Y))) return true;
             if (_physics == null) return false;
-            if (!_entityToHandle.TryGetValue(entity, out var handle)) return false;
+            if (!BodyOf(entity, out var handle)) return false;      // a vehicle: its chassis
             _physics.AddImpulse(handle, impulse);
             return true;
         }
 
         public static bool AddTorque(Entity entity, Vector3 torque)
         {
+            if (Physics2D.Physics2DWorld.AddTorque(entity, torque.Z)) return true;
             if (_physics == null) return false;
-            if (!_entityToHandle.TryGetValue(entity, out var handle)) return false;
+            if (!BodyOf(entity, out var handle)) return false;      // a vehicle: its chassis
             _physics.AddTorque(handle, torque);
             return true;
         }
@@ -940,10 +1358,54 @@ namespace GameEditor.Framework.Scene
             return results.Count;
         }
 
+        /// <summary>The 3D world of the scene that plays (null when it has none, or another backend).</summary>
+        internal static IPhysicsWorld? Physics3D => _physics;
+
+        /// <summary>The 3D body an entity has in the world that plays.</summary>
+        internal static bool TryGetBody(Entity entity, out PhysicsBodyHandle body) => _entityToHandle.TryGetValue(entity, out body);
+
+        // A wheel model whose axle is X: Jolt's wheel transform is given for a model whose axle is Y (GetWheelWorldTransform).
+        private static readonly Quaternion AxleXTurn = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, MathF.PI / 2f);
+
+        // An entity's body: its rigidbody's, or its vehicle's chassis (a vehicle is teleported, pushed and read like a body).
+        private static bool BodyOf(Entity entity, out PhysicsBodyHandle body)
+        {
+            if (_entityToHandle.TryGetValue(entity, out body)) return true;
+            if (_physics != null && _entityToVehicleHandle.TryGetValue(entity, out var vehicle))
+            {
+                body = _physics.GetVehicleBodyHandle(vehicle);
+                return body.IsValid;
+            }
+            return false;
+        }
+
+        // Before each fixed step of the 3D world: the computer's drivers choose their karts' inputs, then every kart drives,
+        // then every aircraft flies.
+        private static void StepKarts(float dt)
+        {
+            Race.Step(dt);
+            ItemSystem.Step(dt);
+            DriverSystem.Step(dt);
+            KartSystem.Step(dt);
+            GameSystems.FixedStepAll(dt);   // the game's own systems (GAME_COMPONENTS_SYSTEMS_DESIGN)
+        }
+
         public static bool TeleportBody(Entity entity, Vector3 position, Quaternion rotation)
         {
+            // A 2D body is read from its Transform before the next step: setting the Transform is the whole of it.
+            if (Physics2D.Physics2DWorld.Has(entity))
+            {
+                var world2D = ECSWorld.Instance;
+                if (!world2D.TryGetComponent<Transform>(entity, out var tr2D)) return false;
+                tr2D.Position = position;
+                tr2D.Rotation = rotation;
+                world2D.AddComponent(entity, tr2D);
+                Physics2D.Physics2DWorld.SetLinearVelocity(entity, Vector2.Zero);
+                Physics2D.Physics2DWorld.SetAngularVelocity(entity, 0f);
+                return true;
+            }
             if (_physics == null) return false;
-            if (!_entityToHandle.TryGetValue(entity, out var handle)) return false;
+            if (!BodyOf(entity, out var handle)) return false;
 
             _physics.SetPosition(handle, position);
             _physics.SetRotation(handle, rotation);
@@ -959,152 +1421,219 @@ namespace GameEditor.Framework.Scene
 
         static void InitializePhysics()
         {
+            // The 2D world, beside whichever 3D one the scene has: made only when the scene has a 2D body.
+            Physics2D.Physics2DWorld.Start(ECSWorld.Instance);
+
+            string? backend = ActiveScene?.PhysicsBackend;
+            if (backend != null && !backend.Equals("jolt", StringComparison.OrdinalIgnoreCase))
+            {
+                if (SimulatorFactory?.Invoke(backend) is { } simulator)
+                {
+                    try
+                    {
+                        simulator.Start(ECSWorld.Instance);
+                        _simulator = simulator;
+                        Logger.Info($"[SceneManager] Physics backend '{backend}' started.");
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Error($"[SceneManager] Physics backend '{backend}' failed to start: {ex.Message}");
+                    }
+                    return;
+                }
+                Logger.Warning($"[SceneManager] Physics backend '{backend}' is not available in this build; using Jolt.");
+            }
+
             _physics = new JoltPhysicsWorld();
             _physics.Initialize(new Vector3(0f, -9.81f, 0f));
             _physics.SetCollisionListener(new PhysicsCollisionDispatcher());
+            _physics.BeforeStep = StepKarts;
 
             var world = ECSWorld.Instance;
-            foreach (Entity entity in world.Entities)
-            {
-                if (!world.TryGetComponent<RigidbodyComponent>(entity, out var rb)) continue;
-                if (!world.TryGetComponent<Transform>(entity, out var tr)) continue;
-
-                // Build the shapes list, populating geometry for ConvexHull/Mesh from the mesh renderer.
-                var shapes = rb.Shapes != null
-                    ? new List<ShapeEntry>(rb.Shapes)
-                    : new List<ShapeEntry> { ShapeEntry.Default() };
-
-                if (world.TryGetComponent<MeshRenderer>(entity, out var mr) &&
-                    PrimitiveMeshSpec.TryParse(mr.MeshPath, out var spec))
-                {
-                    for (int i = 0; i < shapes.Count; i++)
-                    {
-                        var entry = shapes[i];
-                        if (entry.Shape == ColliderShape.ConvexHull && entry.MeshVertices == null)
-                        {
-                            entry.MeshVertices = PrimitiveMeshGeometry.GetHullPoints(spec);
-                            shapes[i] = entry;
-                        }
-                        else if (entry.Shape == ColliderShape.Mesh && entry.MeshVertices == null)
-                        {
-                            (entry.MeshVertices, entry.MeshIndices) = PrimitiveMeshGeometry.GetMeshTriangles(spec);
-                            shapes[i] = entry;
-                        }
-                    }
-                }
-
-                // Child entities store local position/rotation; Jolt needs world-space.
-                var worldPos = GetEntityWorldPosition(world, tr);
-                var worldRot = GetEntityWorldRotation(world, tr);
-
-                var desc = new BodyDesc(
-                    worldPos, worldRot, tr.Scale,
-                    rb.MotionType, rb.Mass, rb.UseGravity, shapes,
-                    rb.Friction, rb.Restitution, rb.LinearDamping, rb.AngularDamping,
-                    rb.IsTrigger, rb.Layer, rb.LayerMask);
-
-                var handle = _physics.CreateBody(desc);
-                _entityToHandle[entity] = handle;
-                _handleToEntity[handle.Value] = entity;
-            }
+            foreach (Entity entity in world.Entities) CreateBody(world, entity);
 
             Logger.Info($"[SceneManager] Physics initialized. {_entityToHandle.Count} bodies created.");
 
             // Create constraints after all bodies are registered.
-            foreach (Entity entity in world.Entities)
-            {
-                if (!world.TryGetComponent<ConstraintComponent>(entity, out var cc)) continue;
-
-                _entityToHandle.TryGetValue(cc.BodyA, out var handleA);
-                _entityToHandle.TryGetValue(cc.BodyB, out var handleB);
-                if (!handleA.IsValid || !handleB.IsValid) continue;
-
-                var cdesc = new ConstraintDesc(
-                    cc.Type,
-                    handleA, handleB,
-                    cc.LocalAnchorA, cc.LocalAnchorB,
-                    cc.LocalAxisA, cc.LocalAxisB,
-                    cc.MinLimit, cc.MaxLimit);
-
-                var ch = _physics.CreateConstraint(cdesc);
-                cc.RuntimeHandle = ch;
-                world.AddComponent(entity, cc);
-            }
+            foreach (Entity entity in world.Entities) CreateConstraint(world, entity);
 
             // Create character controllers.
-            foreach (Entity entity in world.Entities)
-            {
-                if (!world.TryGetComponent<CharacterComponent>(entity, out var cc)) continue;
-                if (!world.TryGetComponent<Transform>(entity, out var tr)) continue;
-
-                var charDesc = new CharacterDesc
-                {
-                    Position           = tr.Position,
-                    Rotation           = tr.Rotation,
-                    Height             = cc.Height,
-                    Radius             = cc.Radius,
-                    MaxSlopeAngle      = cc.MaxSlopeAngle,
-                    MaxStrength        = cc.MaxStrength,
-                    Mass               = cc.Mass,
-                    Friction           = cc.Friction,
-                    GravityFactor      = cc.GravityFactor,
-                    CollisionTolerance = cc.CollisionTolerance,
-                    ShapeOffset        = cc.ShapeOffset,
-                    IsKinematic        = cc.Mode == CharacterMode.Kinematic,
-                    Layer              = cc.Layer,
-                    LayerMask          = cc.LayerMask,
-                };
-                var charHandle = _physics.CreateCharacter(charDesc);
-                _entityToCharHandle[entity] = charHandle;
-                _charHandleToEntity[charHandle.Value] = entity;
-            }
+            foreach (Entity entity in world.Entities) CreateCharacter(world, entity);
 
             // Create vehicle controllers.
-            foreach (Entity entity in world.Entities)
-            {
-                if (!world.TryGetComponent<VehicleComponent>(entity, out var vc)) continue;
-                if (!world.TryGetComponent<Transform>(entity, out var tr)) continue;
+            foreach (Entity entity in world.Entities) CreateVehicle(world, entity);
+        }
 
-                var wheels = new VehicleWheelDesc[vc.Wheels.Length];
-                for (int i = 0; i < vc.Wheels.Length; i++)
+        // What Play makes for each entity of the scene, and Instantiate for the entities it places: a rigid body,
+        // a constraint, a character controller, a vehicle. Each does nothing for an entity without the component.
+
+        static void CreateBody(ECSWorld world, Entity entity)
+        {
+            if (!world.TryGetComponent<RigidbodyComponent>(entity, out var rb)) return;
+            if (!world.TryGetComponent<Transform>(entity, out var tr)) return;
+
+            // Build the shapes list, populating geometry for ConvexHull/Mesh from the mesh renderer.
+            var shapes = rb.Shapes != null
+                ? new List<ShapeEntry>(rb.Shapes)
+                : new List<ShapeEntry> { ShapeEntry.Default() };
+
+            if (world.TryGetComponent<MeshRenderer>(entity, out var trackMr) &&
+                TrackData.TryParseMeshPath(trackMr.MeshPath, out string trackKey, out string trackPart) &&
+                TrackLibrary.Track(trackKey) is { } track)
+            {
+                // A track's road or walls: a Mesh (or hull) shape is the part's own triangles.
+                for (int i = 0; i < shapes.Count; i++)
                 {
-                    var w = vc.Wheels[i];
-                    wheels[i] = new VehicleWheelDesc
+                    var entry = shapes[i];
+                    if ((entry.Shape == ColliderShape.Mesh || entry.Shape == ColliderShape.ConvexHull) && entry.MeshVertices == null)
                     {
-                        LocalPosition     = w.Position,
-                        Radius            = w.Radius,
-                        Width             = w.Width,
-                        SuspMinLength     = w.SuspMinLength,
-                        SuspMaxLength     = w.SuspMaxLength,
-                        SuspFrequency     = w.SuspFrequency,
-                        SuspDamping       = w.SuspDamping,
-                        MaxSteerAngle     = w.MaxSteerAngle,
-                        MaxHandBrakeTorque = w.MaxHandBrakeTorque,
-                        IsDriven          = w.IsDriven,
-                    };
+                        (entry.MeshVertices, entry.MeshIndices) = track.Triangles(trackPart);
+                        shapes[i] = entry;
+                    }
                 }
-                var vdesc = new VehicleDesc
-                {
-                    Type              = vc.Type,
-                    Position          = tr.Position,
-                    Rotation          = tr.Rotation,
-                    ChassisHalfExtent = vc.ChassisHalfExtent,
-                    Mass              = vc.Mass,
-                    COMOffsetY        = vc.COMOffsetY,
-                    MaxEngineTorque   = vc.MaxEngineTorque,
-                    ClutchStrength    = vc.ClutchStrength,
-                    MaxRollAngle      = vc.MaxRollAngle,
-                    Friction          = vc.Friction,
-                    Wheels            = wheels,
-                    Layer             = vc.Layer,
-                    LayerMask         = vc.LayerMask,
-                };
-                var vHandle = _physics!.CreateVehicle(vdesc);
-                vc.RuntimeHandle = vHandle;
-                world.AddComponent(entity, vc);
-                _entityToVehicleHandle[entity] = vHandle;
-                _vehicleHandleToEntity[vHandle.Value] = entity;
             }
+            else if (world.TryGetComponent<MeshRenderer>(entity, out var mr) &&
+                PrimitiveMeshSpec.TryParse(mr.MeshPath, out var spec))
+            {
+                for (int i = 0; i < shapes.Count; i++)
+                {
+                    var entry = shapes[i];
+                    if (entry.Shape == ColliderShape.ConvexHull && entry.MeshVertices == null)
+                    {
+                        entry.MeshVertices = PrimitiveMeshGeometry.GetHullPoints(spec);
+                        shapes[i] = entry;
+                    }
+                    else if (entry.Shape == ColliderShape.Mesh && entry.MeshVertices == null)
+                    {
+                        (entry.MeshVertices, entry.MeshIndices) = PrimitiveMeshGeometry.GetMeshTriangles(spec);
+                        shapes[i] = entry;
+                    }
+                }
+            }
+
+            // Child entities store local position/rotation; Jolt needs world-space.
+            var worldPos = GetEntityWorldPosition(world, tr);
+            var worldRot = GetEntityWorldRotation(world, tr);
+
+            var desc = new BodyDesc(
+                worldPos, worldRot, tr.Scale,
+                rb.MotionType, rb.Mass, rb.UseGravity, shapes,
+                rb.Friction, rb.Restitution, rb.LinearDamping, rb.AngularDamping,
+                rb.IsTrigger, rb.Layer, rb.LayerMask);
+
+            var handle = _physics!.CreateBody(desc);
+            _entityToHandle[entity] = handle;
+            _handleToEntity[handle.Value] = entity;
+        }
+
+        static void CreateConstraint(ECSWorld world, Entity entity)
+        {
+            if (!world.TryGetComponent<ConstraintComponent>(entity, out var cc)) return;
+
+            _entityToHandle.TryGetValue(cc.BodyA, out var handleA);
+            _entityToHandle.TryGetValue(cc.BodyB, out var handleB);
+            if (!handleA.IsValid || !handleB.IsValid) return;
+
+            var cdesc = new ConstraintDesc(
+                cc.Type,
+                handleA, handleB,
+                cc.LocalAnchorA, cc.LocalAnchorB,
+                cc.LocalAxisA, cc.LocalAxisB,
+                cc.MinLimit, cc.MaxLimit);
+
+            var ch = _physics!.CreateConstraint(cdesc);
+            cc.RuntimeHandle = ch;
+            world.AddComponent(entity, cc);
+        }
+
+        static void CreateCharacter(ECSWorld world, Entity entity)
+        {
+            if (!world.TryGetComponent<CharacterComponent>(entity, out var cc)) return;
+            if (!world.TryGetComponent<Transform>(entity, out var tr)) return;
+
+            var charDesc = new CharacterDesc
+            {
+                Position           = tr.Position,
+                Rotation           = tr.Rotation,
+                Height             = cc.Height,
+                Radius             = cc.Radius,
+                MaxSlopeAngle      = cc.MaxSlopeAngle,
+                MaxStrength        = cc.MaxStrength,
+                Mass               = cc.Mass,
+                Friction           = cc.Friction,
+                GravityFactor      = cc.GravityFactor,
+                CollisionTolerance = cc.CollisionTolerance,
+                ShapeOffset        = cc.ShapeOffset,
+                IsKinematic        = cc.Mode == CharacterMode.Kinematic,
+                Layer              = cc.Layer,
+                LayerMask          = cc.LayerMask,
+                StepUp             = cc.StepUp,
+                StickToFloor       = cc.StickToFloor,
+                CrouchHeight       = cc.CrouchHeight,
+            };
+            var charHandle = _physics!.CreateCharacter(charDesc);
+            _entityToCharHandle[entity] = charHandle;
+            _charHandleToEntity[charHandle.Value] = entity;
+        }
+
+        static void CreateVehicle(ECSWorld world, Entity entity)
+        {
+            if (!world.TryGetComponent<VehicleComponent>(entity, out var vc)) return;
+            if (!world.TryGetComponent<Transform>(entity, out var tr)) return;
+
+            var wheels = new VehicleWheelDesc[vc.Wheels.Length];
+            for (int i = 0; i < vc.Wheels.Length; i++)
+            {
+                var w = vc.Wheels[i];
+                wheels[i] = new VehicleWheelDesc
+                {
+                    LocalPosition     = w.Position,
+                    Radius            = w.Radius,
+                    Width             = w.Width,
+                    SuspMinLength     = w.SuspMinLength,
+                    SuspMaxLength     = w.SuspMaxLength,
+                    SuspFrequency     = w.SuspFrequency,
+                    SuspDamping       = w.SuspDamping,
+                    MaxSteerAngle     = w.MaxSteerAngle,
+                    MaxHandBrakeTorque = w.MaxHandBrakeTorque,
+                    IsDriven          = w.IsDriven,
+                    MaxBrakeTorque    = w.MaxBrakeTorque,
+                };
+            }
+            var vdesc = new VehicleDesc
+            {
+                Type              = vc.Type,
+                Position          = tr.Position,
+                Rotation          = tr.Rotation,
+                ChassisHalfExtent = vc.ChassisHalfExtent,
+                ChassisCenter     = vc.ChassisCenter,
+                Mass              = vc.Mass,
+                COMOffsetY        = vc.COMOffsetY,
+                MaxEngineTorque   = vc.MaxEngineTorque,
+                ClutchStrength    = vc.ClutchStrength,
+                MaxRollAngle      = vc.MaxRollAngle,
+                Friction          = vc.Friction,
+                MinRPM            = vc.MinRPM,
+                MaxRPM            = vc.MaxRPM,
+                GearRatios        = vc.GearRatios,
+                ReverseRatio      = vc.ReverseRatio,
+                ShiftUpRPM        = vc.ShiftUpRPM,
+                ShiftDownRPM      = vc.ShiftDownRPM,
+                ManualGears       = vc.ManualGears,
+                DifferentialRatio = vc.DifferentialRatio,
+                LimitedSlipRatio  = vc.LimitedSlipRatio,
+                AntiRollStiffness = vc.AntiRollStiffness,
+                Wheels            = wheels,
+                Layer             = vc.Layer,
+                LayerMask         = vc.LayerMask,
+            };
+            var vHandle = _physics!.CreateVehicle(vdesc);
+            vc.RuntimeHandle = vHandle;
+            world.AddComponent(entity, vc);
+            _entityToVehicleHandle[entity] = vHandle;
+            _vehicleHandleToEntity[vHandle.Value] = entity;
+            var chassis = _physics.GetVehicleBodyHandle(vHandle);
+            if (chassis.IsValid) _handleToEntity[chassis.Value] = entity;      // a ray that hits the chassis names the car
         }
 
         /// <summary>
@@ -1142,6 +1671,13 @@ namespace GameEditor.Framework.Scene
         /// Returns the world-space position of <paramref name="tr"/> by resolving the parent chain.
         /// For root entities (no parent) this is just <c>tr.Position</c>.
         /// </summary>
+        /// <summary>An entity's rotation in the world, through its parents.</summary>
+        internal static Quaternion WorldRotationOf(ECSWorld world, in Transform tr) => GetEntityWorldRotation(world, in tr);
+
+        /// <summary>A place and a rotation in the world as the values an entity under <paramref name="parent"/> stores.</summary>
+        internal static (Vector3 Position, Quaternion Rotation) ToLocal(ECSWorld world, Entity? parent, Vector3 worldPosition, Quaternion worldRotation)
+            => WorldToLocalTransform(world, parent, worldPosition, worldRotation);
+
         static Vector3 GetEntityWorldPosition(ECSWorld world, in Transform tr)
         {
             if (!tr.Parent.HasValue) return tr.Position;
@@ -1194,6 +1730,15 @@ namespace GameEditor.Framework.Scene
 
         static void ShutdownPhysics()
         {
+            Physics2D.Physics2DWorld.Stop();
+            if (_simulator != null)
+            {
+                _simulator.Stop();
+                _simulator = null;
+                Logger.Info("[SceneManager] Physics backend stopped.");
+                return;
+            }
+
             // Destroy constraints before bodies.
             var world = ECSWorld.Instance;
             foreach (Entity entity in world.Entities)
@@ -1237,6 +1782,47 @@ namespace GameEditor.Framework.Scene
             return true;
         }
 
+        /// <summary>Crouches or stands the character (its CrouchHeight capsule). False when it cannot: no crouch height, or
+        /// no room above to stand - it stays crouched (Phase H E2).</summary>
+        public static bool SetCharacterCrouched(Entity entity, bool crouched)
+        {
+            if (_physics == null || !_entityToCharHandle.TryGetValue(entity, out var h)) return false;
+            return _physics.SetCharacterCrouched(h, crouched);
+        }
+
+        public static bool IsCharacterCrouched(Entity entity)
+            => _physics != null && _entityToCharHandle.TryGetValue(entity, out var h) && _physics.IsCharacterCrouched(h);
+
+        /// <summary>Places the character's feet at <paramref name="position"/> at once (no collision on the way), at rest: a
+        /// trainee getting out of a vehicle, a restart.</summary>
+        public static bool TeleportCharacter(Entity entity, Vector3 position)
+        {
+            if (_physics == null || !_entityToCharHandle.TryGetValue(entity, out var h)) return false;
+            _physics.SetCharacterHeld(h, true);
+            _physics.SetCharacterPosition(h, position);
+            _physics.SetCharacterHeld(h, false);
+            if (ECSWorld.Instance.TryGetComponentRef<Transform>(entity, out var tr)) tr.Value.Position = position;
+            return true;
+        }
+
+        /// <summary>Places a character at once and leaves it held or free as it was (a scripted move steps a held character
+        /// along its way: TeleportCharacter would let it go).</summary>
+        public static bool PlaceCharacter(Entity entity, Vector3 position)
+        {
+            if (_physics == null || !_entityToCharHandle.TryGetValue(entity, out var h)) return false;
+            _physics.SetCharacterPosition(h, position);
+            if (ECSWorld.Instance.TryGetComponentRef<Transform>(entity, out var tr)) tr.Value.Position = position;
+            return true;
+        }
+
+        /// <summary>Held: the character neither moves by itself nor falls (in a vehicle, a scripted move); let go: it moves again.</summary>
+        public static bool SetCharacterHeld(Entity entity, bool held)
+        {
+            if (_physics == null || !_entityToCharHandle.TryGetValue(entity, out var h)) return false;
+            _physics.SetCharacterHeld(h, held);
+            return true;
+        }
+
         public static bool IsCharacterGrounded(Entity entity)
         {
             if (_physics == null || !_entityToCharHandle.TryGetValue(entity, out var h)) return false;
@@ -1277,6 +1863,23 @@ namespace GameEditor.Framework.Scene
             if (_setVehicleInputBridge != null) return _setVehicleInputBridge(entity, steer, throttle, brake, handBrake);
             if (_physics == null || !_entityToVehicleHandle.TryGetValue(entity, out var h)) return false;
             _physics.SetVehicleInput(h, steer, throttle, brake, handBrake);
+            return true;
+        }
+
+        /// <summary>A wheeled vehicle's drive now: its speed along its forward (m/s, negative backward), its engine's revolutions
+        /// a minute, its gear (negative reverse, 0 neutral) - a speedometer, a rev counter, an engine's sound.</summary>
+        public static bool TryGetVehicleDrive(Entity entity, out float speed, out float rpm, out int gear)
+        {
+            speed = rpm = 0f; gear = 0;
+            if (_physics == null || !_entityToVehicleHandle.TryGetValue(entity, out var h)) return false;
+            return _physics.GetVehicleDrive(h, out speed, out rpm, out gear);
+        }
+
+        /// <summary>A vehicle with ManualGears: its gear (-1 reverse, 0 neutral, 1 up).</summary>
+        public static bool SetVehicleGear(Entity entity, int gear)
+        {
+            if (_physics == null || !_entityToVehicleHandle.TryGetValue(entity, out var h)) return false;
+            _physics.SetVehicleGear(h, gear);
             return true;
         }
 

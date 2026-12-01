@@ -13,6 +13,7 @@
 //       Sokol frame can each append without clobbering one another.
 
 using System;
+using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using Frent;
@@ -30,6 +31,7 @@ using PbrSkinMorph = pbr_skinning_morphing_shader_cs_pbr_skinning_morphing;
 using PbrSkinMorphCsm1 = pbr_skinning_morphing_csm1_shader_cs_pbr_skinning_morphing_csm1;
 using PbrSkinMorphCsm4 = pbr_skinning_morphing_csm4_shader_cs_pbr_skinning_morphing_csm4;
 using PbrTx = pbr_transmission_shader_cs_pbr_transmission.Shaders;
+using PbrClustered = pbr_clustered_shader_cs_pbr_clustered.Shaders;
 using GameEditor.Framework.Core;
 using GameEditor.Framework.ECS;
 using GameEditor.Framework.ECS.Components;
@@ -61,7 +63,10 @@ namespace GameEditor.Framework.Renderer.Server
         private static readonly InstanceBuffer     _skinnedInstanceBuf = new();
         private static int _animationFrame;
         private static readonly System.Collections.Generic.List<(Animation.SkinnedMeshRenderer smr, Animation.SkinnedCharacterRegistry.Entry entry, Resources.SkinnedMesh mesh, Matrix4x4 model)> _skinnedDraws = new();
-        private static readonly Materials.PbrMaterial _skinnedFallbackMat = new()
+        // What a mesh with no material is drawn with (static and skinned): matte white PBR. The PBR shader
+        // tonemaps, so a white surface in full light keeps its shading; Blinn-Phong, which works in
+        // display space, clipped it to pure white. Blinn-Phong stays for .mtl materials.
+        private static readonly Materials.PbrMaterial _defaultMat = new()
         {
             BaseColorFactor = Vector4.One, MetallicFactor = 0f, RoughnessFactor = 0.8f,
         };
@@ -71,11 +76,14 @@ namespace GameEditor.Framework.Renderer.Server
         private static readonly InstanceBuffer _transmissionInstanceBuf = new(256);
         private static readonly System.Collections.Generic.List<(Matrix4x4 model, Resources.MeshResource mesh, Materials.PbrMaterial mat)> _transmissionDraws = new();
         private static readonly ScreenCopyPass _screenCopyPass = new();
+        private static readonly FxaaPass _fxaaPass = new();                  // G8.9c
+        private static readonly OffscreenTarget _fxaaTarget = new();         // the editor's Game view's FXAA picture, copied back
         private static sg_image _screenCopyImg;
         private static sg_view  _screenCopyAttView;   // color-attachment view (blit target)
         private static sg_view  _screenCopyTexView;   // texture view (sampled in the refraction shader)
         private static sg_sampler _screenSampler;     // linear / clamp-to-edge for refraction sampling
         private static int _screenCopyW, _screenCopyH;
+        private static sg_pixel_format _screenCopyFormat;
         // Cap so a pathological scene can't unbounded-grow the deferred list; glass is rare.
         private const int TransmissionDrawCap = 256;
 
@@ -85,6 +93,8 @@ namespace GameEditor.Framework.Renderer.Server
         private static readonly ShadowPass         _shadowPass  = new();
         private static readonly ShadowDebugPass     _shadowDebugPass = new();
         private static readonly TonemapPass         _tonemapPass = new();
+        // G8.9a: a view's bloom chain (its own sizes; the Scene and Game views each keep theirs), freed while bloom is off.
+        private static readonly Dictionary<OffscreenTarget, BloomPass> _bloomOf = new();
         private static readonly SkyboxPass          _skyboxPass  = new();
         private static readonly RenderView?[]      _views       = new RenderView[RenderingConstants.MAX_VIEWS];
         private static sg_sampler _shadowSampler;
@@ -101,6 +111,50 @@ namespace GameEditor.Framework.Renderer.Server
         private static EnvironmentSettings? _envSettings;
         // Bumped on every ApplyEnvironment so a slow async cubemap load can't clobber a newer env.
         private static int _envGeneration;
+
+        // Environment ambient (EnvironmentSettings.Ambient*), recomputed by UpdateAmbient whenever the
+        // settings or the environment change. Blinn-Phong: constant colour + sky SH (AmbientSH.Pack);
+        // PBR: u_AmbientParams (diffuse IBL × x + yzw). Before any ApplyEnvironment: the old fixed 0.1.
+        private static readonly Vector4[] _ambientSky = new Vector4[9];
+        private static Vector3 _ambientConst     = new(0.1f, 0.1f, 0.1f);
+        private static Vector4 _pbrAmbientParams = new(1f, 0f, 0f, 0f);
+        // Blinn-Phong output is not tonemapped (PBR's is): at full sky irradiance a face lit by a
+        // unit-intensity light clips to white. Half keeps lit faces shaded and unlit faces readable.
+        private const float BlinnSkyAmbientScale = 0.5f;
+
+        /// <summary>
+        /// Editor preview sun (Godot's "Preview Sun"): when set, a white directional light travelling
+        /// along this direction lights (and shadows) the view while the scene has no enabled
+        /// directional light. Collected per view — set it only around the views that should get it.
+        /// </summary>
+        public static Vector3? PreviewSunDirection { get; set; }
+
+        // ── §9.2 (examples/GameEditor/docs/EDITOR_ENHANCEMENTS_DESIGN.md): a preview - a model or a material drawn alone ──
+
+        private static PreviewDraw[] _previewDraws = new PreviewDraw[64];
+        private static int _previewCount;
+        private static bool _preview;                 // SubmitMeshes / CollectLightsAndShadows: the preview's draws, not the scene
+        private static Vector3 _previewKeyLight;
+
+        /// <summary>
+        /// Draws <paramref name="draws"/> alone into the pass that is open (an editor's thumbnail): none of the scene - its
+        /// meshes, skinned characters, particles, lights, probes, lightmaps, sprites, texts - and no shadows; lit by one
+        /// directional key light from <paramref name="keyLight"/> (the direction the light travels) and the environment's
+        /// image light. Its own view slot (<paramref name="viewIndex"/>, 6 by default) keeps the scene views' lighting.
+        /// </summary>
+        public static void SubmitPreview(in Matrix4x4 viewProj, ReadOnlySpan<PreviewDraw> draws, Vector3 keyLight,
+                                         PipelineFlags basePipelineFlags = PipelineFlags.OffscreenRt, int viewIndex = 6)
+        {
+            if (!_initialized || draws.Length == 0) return;
+            if (_previewDraws.Length < draws.Length) _previewDraws = new PreviewDraw[draws.Length];
+            draws.CopyTo(_previewDraws);
+            _previewCount = draws.Length;
+            _previewKeyLight = keyLight.LengthSquared() > 1e-8f ? Vector3.Normalize(keyLight) : -Vector3.UnitY;
+            _preview = true;
+            _hdrPass = (basePipelineFlags & PipelineFlags.Hdr) != 0;
+            try { SubmitMeshes(in viewProj, basePipelineFlags, viewIndex, false, null); }
+            finally { _preview = false; _previewCount = 0; }
+        }
 
         // One-shot IBL diagnostics: logs the first few PBR draws (use_ibl state, material
         // metallic/roughness, bound env view ids) so a "no reflections" report is debuggable.
@@ -142,10 +196,155 @@ namespace GameEditor.Framework.Renderer.Server
             foreach (var dict in _prevLodLevel) dict.Remove(e);
         }
 
-        // Top-N light selection scratch (M2): keep the highest-importance lights only.
-        private static readonly Light[] _topLights = new Light[RenderingConstants.MAX_LIGHTS];
-        private static readonly float[] _topLightScores = new float[RenderingConstants.MAX_LIGHTS];
+        // Top-N light selection scratch (M2): keep the highest-importance lights only — MAX_LIGHTS in Forward, up to
+        // Forward+'s limit (ClusterData.MaxLightsFor) in a Forward+ view.
+        private const int MaxSelectableLights = 256;
+        private static readonly Light[] _topLights = new Light[MaxSelectableLights];
+        private static readonly float[] _topLightScores = new float[MaxSelectableLights];
         private static int _topLightCount;
+        /// <summary>The punctual lights the last view drew in real time (a check: Baked lights with a bake loaded are not, M8a).</summary>
+        public static int LightsDrawn => _topLightCount;
+        private static int _topLightCap = RenderingConstants.MAX_LIGHTS;
+
+        // ── Forward+ (G8.2, examples/GameEditor/docs/CLUSTERED_LIGHTING_DESIGN.md) ────────────────────────────
+        /// <summary>
+        /// The project's Rendering Path (config.json "rendering"): Forward+ lights a perspective view through the cluster
+        /// grid, up to 256 lights on desktop and 32 on a phone and in a browser; Forward loops 32 lights on every pixel.
+        /// Forward+ falls back to Forward on LOW_TIER, for an orthographic view and a view without camera data.
+        /// </summary>
+        public static RenderingPath Path { get; set; } = RenderingPath.ForwardPlus;
+        /// <summary>A config.json "renderingPath" ("forward" / "forward+") as a path; anything else is Forward+.</summary>
+        public static RenderingPath PathOf(string? text)
+            => string.Equals(text?.Trim(), "forward", StringComparison.OrdinalIgnoreCase) ? RenderingPath.Forward : RenderingPath.ForwardPlus;
+        public static string TextOf(RenderingPath path) => path == RenderingPath.Forward ? "forward" : "forward+";
+        private static ClusterData? _clusterData;
+        private static sg_view _clusterView;
+        private static PbrClustered.pbr_clustered_pbr_cluster_params_t _clusterParams;
+        /// <summary>True while the view being drawn is in Forward+.</summary>
+        public static bool ViewIsClustered { get; private set; }
+
+        // ── HDR and tonemapping (G8.3, examples/GameEditor/docs/HDR_TONEMAP_DESIGN.md) ─────────────────────────
+        /// <summary>The scene's tone curve (the Environment's): None keeps today's picture.</summary>
+        public static TonemapMode Tonemapping { get; set; } = TonemapMode.None;
+        /// <summary>The scene's exposure, in EV (the picture × 2^EV before the curve); 0 = none.</summary>
+        public static float ExposureEV { get; set; }
+        /// <summary>
+        /// The scene is drawn into an HDR target and tonemapped: a tone curve or an exposure is asked for and the GPU can
+        /// draw into a float target. Otherwise the path of before, at its cost.
+        /// </summary>
+        public static bool HdrActive => (Tonemapping != TonemapMode.None || ExposureEV != 0f || PostEffects.Any) && ShaderVariantCache.HasHdr && HdrAllowed;
+        /// <summary>
+        /// The scene is drawn through a companion target and the tonemap / post pass (G8.9): <see cref="HdrActive"/>, or a
+        /// post effect on a GPU (or a quality level) without float targets - then the companion is RGBA8 and the curve
+        /// stays in the shaders' output (G8.3's fallback).
+        /// </summary>
+        public static bool SceneTargetActive => HdrActive || PostEffects.Any;
+        /// <summary>The images the bloom holds now, in every view (0 while it is off): for the checks.</summary>
+        public static int BloomImages { get { int n = 0; foreach (var b in _bloomOf.Values) n += b.LiveImages; return n; } }
+        private static bool _hdrPass;   // the pass drawn now is an HDR target's: linear output, no sprites
+        private static bool _companion; // the view's scene is drawn into its companion (BeginScene → EndScene)
+        private static readonly System.Collections.Generic.Dictionary<OffscreenTarget, OffscreenTarget> _hdrOf = new();
+
+        /// <summary>
+        /// Opens the pass a view's scene is drawn in: the view's own (as before) or, when <see cref="HdrActive"/>, its HDR
+        /// companion (sharing its depth). Returns the pipeline flags SubmitView takes for it, and whether the skybox is HDR.
+        /// </summary>
+        public static PipelineFlags BeginScene(OffscreenTarget view, sg_color clear)
+        {
+            _companion = SceneTargetActive;
+            if (!_companion) { sg_begin_pass(view.MakePass(clear)); return PipelineFlags.OffscreenRt; }
+            bool hdrOn = HdrActive;
+            if (!_hdrOf.TryGetValue(view, out var hdr)) _hdrOf[view] = hdr = new OffscreenTarget();
+            hdr.Follow(view, hdrOn ? ShaderVariantCache.HdrFormat : sg_pixel_format.SG_PIXELFORMAT_RGBA8);
+            sg_begin_pass(hdr.MakePass(clear));
+            return hdrOn ? PipelineFlags.OffscreenRt | PipelineFlags.Hdr : PipelineFlags.OffscreenRt;
+        }
+
+        /// <summary>
+        /// Ends the scene's pass begun by <see cref="BeginScene"/>: its glass (RenderTransmission), and — when it was HDR —
+        /// the view's own pass opened with the depth kept and the scene tonemapped into it, then the sprites and world
+        /// particles. Returns with the view's pass open: what is drawn over the scene (grid, gizmos) comes next, then
+        /// <c>sg_end_pass</c>. When it was not HDR the view's pass is open too (re-opened after the glass, colour and depth
+        /// kept).
+        /// </summary>
+        public static void EndScene(OffscreenTarget view, in Matrix4x4 viewProj, PipelineFlags flags)
+        {
+            sg_end_pass();
+            bool hdr = (flags & PipelineFlags.Hdr) != 0;
+            bool companion = _companion;
+            _companion = false;
+            var drawn = companion ? _hdrOf[view] : view;
+            RenderTransmission(drawn, in viewProj);
+            // G8.9a: the bloom of the scene's picture, before the view's pass is opened (its own passes).
+            sg_view bloomView = default;
+            Vector3 bloom = Vector3.Zero;
+            if (companion && PostEffects.Bloom.On)
+            {
+                if (!_bloomOf.TryGetValue(view, out var bp)) _bloomOf[view] = bp = new BloomPass();
+                bloomView = bp.Render(drawn.TexView, drawn.Width, drawn.Height, in PostEffects.Bloom, !hdr,
+                                      hdr ? ShaderVariantCache.HdrFormat : sg_pixel_format.SG_PIXELFORMAT_RGBA8);
+                bloom = PostEffects.NormalisedTint(PostEffects.Bloom.Tint) * PostEffects.Bloom.Intensity;
+            }
+            sg_begin_pass(new sg_pass
+            {
+                attachments = { colors = { [0] = view.ColorAttView }, depth_stencil = view.DepthAttView },
+                action =
+                {
+                    colors = { [0] = new sg_color_attachment_action
+                    {
+                        load_action  = companion ? sg_load_action.SG_LOADACTION_DONTCARE : sg_load_action.SG_LOADACTION_LOAD,
+                        store_action = sg_store_action.SG_STOREACTION_STORE
+                    } },
+                    depth = new sg_depth_attachment_action
+                    {
+                        load_action  = sg_load_action.SG_LOADACTION_LOAD,
+                        store_action = sg_store_action.SG_STOREACTION_STORE
+                    }
+                },
+                label = companion ? "scene-tonemap-pass" : "scene-over-pass"
+            });
+            if (!companion) return;
+            _hdrPass = false;
+            // HDR: exposure, curve, the post effects; an RGBA8 companion (no float target): the post effects only.
+            _tonemapPass.Render(drawn.TexView, hdr ? MathF.Pow(2f, ExposureEV) : 1f, hdr ? TonemapType(Tonemapping) : 0, bloomView, bloom, encoded: !hdr,
+                                aspect: drawn.Width / (float)Math.Max(1, drawn.Height));
+            Sprites2D.SpriteRenderSystem.Draw(ECSWorld.Instance, in viewProj, true);
+            Text3DRenderer.Draw(ECSWorld.Instance, in viewProj, true);   // text is not tonemapped (G8.4)
+            if (DrawScriptLines) ScriptLinesRenderer.Draw(in viewProj);
+        }
+
+        /// <summary>
+        /// The view being drawn shows the lines scripts draw in the world (Scripting.Draw): set by an editor for its Scene
+        /// view, and for its Game view when its Gizmos toggle is on; never in a built game (G8.4 D3).
+        /// </summary>
+        public static bool DrawScriptLines { get; set; }
+
+        /// <summary>A config.json "environmentTonemapping" ("none" / "neutral" / "aces") as a mode; anything else is None.</summary>
+        public static TonemapMode TonemapOf(string? text) => text?.Trim().ToLowerInvariant() switch
+        {
+            "aces" => TonemapMode.Aces, "neutral" => TonemapMode.Neutral, _ => TonemapMode.None,
+        };
+        public static string TextOf(TonemapMode m) => m switch { TonemapMode.Aces => "aces", TonemapMode.Neutral => "neutral", _ => "none" };
+
+        // A GPU without float targets (or ShaderVariantCache.ForceNoHdr): the curve and the exposure in the shaders' own
+        // output instead (pbr.glsl, the skybox) — the same picture for opaque surfaces.
+        private static bool Fallback => !(ShaderVariantCache.HasHdr && HdrAllowed) && (Tonemapping != TonemapMode.None || ExposureEV != 0f);
+        private static float FallbackType => Fallback ? TonemapType(Tonemapping) : 0f;
+        private static float FallbackExposure => Fallback ? MathF.Pow(2f, ExposureEV) : 1f;
+
+        // TonemapPass's operators: 0 none (exposure only), 2 ACES (the fitted RRT + ODT), 3 Khronos PBR Neutral.
+        private static int TonemapType(TonemapMode m) => m switch { TonemapMode.Aces => 2, TonemapMode.Neutral => 3, _ => 0 };
+
+        // The CLUSTERED pipeline's extras (the cluster texture, its sampler, the cluster block); nothing for the others.
+        // Every CLUSTERED shader has them at the same slots (view 12, sampler 9, block 7: pbr_fs_uniforms.glsl).
+        private static sg_bindings ClusterBind(sg_bindings b)
+        {
+            if (!_shaderCache.CurrentClustered) return b;
+            b.views[PbrClustered.VIEW_pbr_clustered_cluster_tex] = _clusterView;
+            b.samplers[PbrClustered.SMP_pbr_clustered_cluster_smp] = _jointSampler;
+            sg_apply_uniforms(PbrClustered.UB_pbr_clustered_pbr_cluster_params, SG_RANGE(ref _clusterParams));
+            return b;
+        }
 
         // ── Frame stats ──────────────────────────────────────────────────────────────────
 
@@ -175,6 +374,215 @@ namespace GameEditor.Framework.Renderer.Server
         public static int ShadowQuality { get; set; } = 1;
 
         /// <summary>
+        /// Forward (not Forward+): the most spot / point lights an object is lit by - the view's most important that reach
+        /// its bounds; directional lights always. 0: every light of the view on every pixel (each light costs every pixel:
+        /// a Galaxy A71, 13 ms a frame a lamp). Objects of one light set are drawn together; each draw's light block holds
+        /// its set's lights only.
+        /// </summary>
+        public static int PerObjectLights { get; set; }
+
+        /// <summary>
+        /// The quality level's Shadowmask: with a bake whose shadowmask is of the view's sun (a Mixed light), the sun's shadow
+        /// on lightmapped surfaces comes from the mask and its real-time maps hold only the casters that are not lightmapped;
+        /// a map left with none is not sampled. Off: every caster in real time.
+        /// </summary>
+        public static bool Shadowmask { get; set; }
+
+        /// <summary>A weak phone's shading (QualityLevel.SimpleShading): the PBR shader's short branch - baked or diffuse
+        /// light, each light's diffuse with the sun's shadow; no specular, no reflections. Sent as use_ibl 2 (with the sky's
+        /// diffuse light) or 3 (without).</summary>
+        public static bool SimpleShading { get; set; }
+
+        // Forward+ is not a weak phone's path (its shader takes its lights from the cluster texture, not the per-object block the
+        // simple branch reads - it is not compiled there): a clustered view keeps the full shading.
+        private static int UseIbl(bool iblActive) => SimpleShading && !ViewIsClustered ? (iblActive ? 2 : 3) : (iblActive ? 1 : 0);
+        private static bool _shadowmaskView;   // this view's sun is the bake's shadowmask light (and the level uses it)
+        private static bool _sunMapEmpty;      // ... and its maps have no caster: the shaders do not sample them
+        private static int _sunShadowDraws;    // the draws into the sun's maps, the last view that drew them
+
+        private static readonly int[] _cmdLightSet = new int[RenderingConstants.MAX_DRAWS];   // 0: all the view's lights
+        // Each draw's lightmap page + 1 (0: not lightmapped): a group's draws share one; the group's, while it draws.
+        private static readonly int[] _cmdLmPage = new int[RenderingConstants.MAX_DRAWS];
+        private static int _groupLmPage = -1;
+        private static readonly ulong[] _cmdLightKey = new ulong[RenderingConstants.MAX_DRAWS];   // its set's key (0: all)
+
+        // ── The light blocks of a view's draws, built once (a draw built its own - 260 vec4 - every time) ────────────
+        // The PBR block's layout (pbr_fs_uniforms.glsl): 32 lights × 4, spot shadows 8 × 4, point shadows 24 × 4, ambient_num.
+        private const int PbrBlockVec4s = 128 + 32 + 96 + 1;
+        private static readonly Vector4[] _viewLightBlock = new Vector4[PbrBlockVec4s];
+        private static int _lightsVersion, _viewBlockVersion = -1;
+        private static Vector4[][] _setBlocks = new Vector4[16][];
+        private static int[] _setBlockVersion = new int[16];
+        private static bool _mainWalk;      // the main walk of a view's draws: its blocks are applied (ApplyViewLights)
+        private static int _groupLightSet;  // the group drawn now: its light set (0: all)
+
+        private static Vector4[] ViewLightBlock()
+        {
+            if (_viewBlockVersion == _lightsVersion) return _viewLightBlock;
+            var b = _viewLightBlock;
+            Array.Clear(b);
+            int n = _lightBuf.Count;
+            var span = _lightBuf.ActiveSpan;
+            for (int l = 0; l < n; l++)
+            {
+                b[l * 4 + 0] = span[l].PositionType;
+                b[l * 4 + 1] = span[l].DirectionRange;
+                b[l * 4 + 2] = span[l].ColorIntensity;
+                b[l * 4 + 3] = span[l].SpotShadow;
+            }
+            for (int si = 0; si < ShadowAtlas.SpotSlices; si++)
+            {
+                var m = _spotShadowViewProj[si];
+                int o = 128 + si * 4;
+                b[o + 0] = new Vector4(m.M11, m.M12, m.M13, m.M14);
+                b[o + 1] = new Vector4(m.M21, m.M22, m.M23, m.M24);
+                b[o + 2] = new Vector4(m.M31, m.M32, m.M33, m.M34);
+                b[o + 3] = new Vector4(m.M41, m.M42, m.M43, m.M44);
+            }
+            for (int pi = 0; pi < _pointShadowViewProj.Length && pi < 24; pi++)
+            {
+                var m = _pointShadowViewProj[pi];
+                int o = 160 + pi * 4;
+                b[o + 0] = new Vector4(m.M11, m.M12, m.M13, m.M14);
+                b[o + 1] = new Vector4(m.M21, m.M22, m.M23, m.M24);
+                b[o + 2] = new Vector4(m.M31, m.M32, m.M33, m.M34);
+                b[o + 3] = new Vector4(m.M41, m.M42, m.M43, m.M44);
+            }
+            b[256] = new Vector4(0f, 0f, 0f, n);
+            _viewBlockVersion = _lightsVersion;
+            return b;
+        }
+
+        // A light set's block: the view's, its light array holding the set's lights only (in order), its count the set's.
+        private static Vector4[] SetLightBlock(int id)
+        {
+            if (id >= _setBlocks.Length)
+            {
+                Array.Resize(ref _setBlocks, Math.Max(id + 1, _setBlocks.Length * 2));
+                Array.Resize(ref _setBlockVersion, _setBlocks.Length);
+            }
+            var d = _setBlocks[id] ??= new Vector4[PbrBlockVec4s];
+            if (_setBlockVersion[id] == _lightsVersion) return d;
+            var full = ViewLightBlock();
+            full.CopyTo(d, 0);
+            ulong key = _lightSets[id];
+            int count = (int)((key >> 40) & 0xF);
+            for (int k = 0; k < count; k++)
+            {
+                int li = (int)((key >> (5 * k)) & 31);
+                Array.Copy(full, li * 4, d, k * 4, 4);
+            }
+            d[256].W = count;
+            _setBlockVersion[id] = _lightsVersion;
+            return d;
+        }
+
+        private static void ApplyViewLights(int slot)
+        {
+            var block = _groupLightSet > 0 ? SetLightBlock(_groupLightSet) : ViewLightBlock();
+            LowTierUniforms.ApplyPbrBlock(slot, block, _shaderCache.CurrentLow);
+        }
+        private static readonly Dictionary<ulong, int> _lightSetIds = new();
+        private static readonly List<ulong> _lightSets = new() { 0 };
+
+        // Each visible draw's light set: its index into _lightSets (0 = all). A set is its lights' indices in the view's
+        // list (5 bits each, in the list's order: most important first), its count in bits 40-43.
+        private static void AssignObjectLights(int visibleCount)
+        {
+            _lightSetIds.Clear();
+            _lightSets.Clear();
+            _lightSets.Add(0);
+            _lightsVersion++;   // the sets' blocks are old
+            int limit = PerObjectLights, n = _lightBuf.Count;
+            bool on = limit > 0 && !ViewIsClustered && n > 0;
+            if (!on)
+            {
+                for (int j = 0; j < visibleCount; j++) _cmdLightSet[_visible[j]] = 0;
+                return;
+            }
+            // Each draw's key, in parallel (native; in order on the web): it reads the lights and writes its own key only.
+            Concurrency.ParallelWork.For(visibleCount, 128, (from, to) =>
+            {
+                var lights = _lightBuf.ActiveSpan;
+                for (int j = from; j < to; j++) _cmdLightKey[_visible[j]] = LightSetKey(_visible[j], lights, n, limit);
+            });
+            // The keys' ids, in order (one dictionary).
+            for (int j = 0; j < visibleCount; j++)
+            {
+                int idx = _visible[j];
+                ulong key = _cmdLightKey[idx];
+                if (key == 0) { _cmdLightSet[idx] = 0; continue; }
+                if (!_lightSetIds.TryGetValue(key, out int id))
+                {
+                    id = _lightSets.Count;
+                    _lightSets.Add(key);
+                    _lightSetIds[key] = id;
+                }
+                _cmdLightSet[idx] = id;
+            }
+        }
+
+        // A draw's light set: the directional lights and the first `limit` spot / point lights that reach its bounds, in
+        // the view's order; 0 when that is every light of the view.
+        private static ulong LightSetKey(int idx, ReadOnlySpan<GpuLight> lights, int n, int limit)
+        {
+            {
+                Vector3 c = _cmds[idx].BoundsCenter;
+                float r = _cmds[idx].BoundsRadius;
+                ulong key = 0;
+                int count = 0, locals = 0;
+                bool all = true;
+                for (int li = 0; li < n && li < 32; li++)
+                {
+                    var pt = lights[li].PositionType;
+                    bool take;
+                    if ((int)(pt.W + 0.5f) == 0) take = true;   // directional
+                    else
+                    {
+                        float reach = lights[li].DirectionRange.W + r;
+                        take = locals < limit && Vector3.DistanceSquared(c, new Vector3(pt.X, pt.Y, pt.Z)) < reach * reach;
+                        if (take) locals++;
+                    }
+                    if (take && count < 8) { key |= (ulong)li << (5 * count); count++; }
+                    else all = false;
+                }
+                return all ? 0UL : key | ((ulong)count << 40);
+            }
+        }
+
+        // ── The quality level's values (G8.5, examples/GameEditor/docs/QUALITY_TIERS_DESIGN.md; set by Quality.Apply) ──
+        /// <summary>A view's light limit: Forward never more than 32, Forward+ never more than the GPU's (256 / 32).</summary>
+        public static int MaxLights { get; set; } = MaxSelectableLights;
+        /// <summary>Spot and point lights cast their shadows (a directional light's are kept).</summary>
+        public static bool PunctualShadows { get; set; } = true;
+        /// <summary>The scene may be drawn into an HDR target when the Environment asks for a curve or an exposure;
+        /// false: the in-shader fallback (the same picture for opaque surfaces, no target).</summary>
+        public static bool HdrAllowed { get; set; } = true;
+        /// <summary>The 3D scene's pixels, a share of the view's (0.5–1); the game's UI stays full size. Read by the
+        /// frame that draws a game's view (GameApplication, an editor's Game view).</summary>
+        public static float RenderScale { get; set; } = 1f;
+        /// <summary>The scene target's size at <see cref="RenderScale"/>: at least one pixel.</summary>
+        public static int Scaled(int size) => Math.Max(1, (int)MathF.Round(size * Math.Clamp(RenderScale, 0.5f, 1f)));
+
+        /// <summary>The shadow atlas's slice size (spot and directional), in pixels; a point light's cube faces are a
+        /// quarter of it. Changing it makes the shadow textures again, between frames.</summary>
+        /// <summary>A point light's cube face size now (a quarter of <see cref="ShadowResolution"/>).</summary>
+        public static int PointShadowResolution => _cubeShadows.FaceSize;
+
+        public static int ShadowResolution
+        {
+            get => _shadowAtlas.SliceSize;
+            set
+            {
+                int size = Math.Clamp(value, 256, 4096);
+                if (size == _shadowAtlas.SliceSize) return;
+                _shadowAtlas.Resize(size);
+                _cubeShadows.Resize(Math.Max(128, size / 4));
+                _shadowPass.Resize(_shadowAtlas.SliceSize, _cubeShadows.FaceSize);
+            }
+        }
+
+        /// <summary>
         /// When true (and a Scene-view camera frustum is supplied), the directional shadow uses
         /// 4-cascade CSM for PBR surfaces. When false, the proven single caster-fit map (CSM1) is
         /// used for both PBR and blinn-phong. Default OFF: the single-fit map is what blinn-phong
@@ -189,6 +597,9 @@ namespace GameEditor.Framework.Renderer.Server
         /// Transient debug aid — not persisted.
         /// </summary>
         public static int PbrDebugViewMode { get; set; } = 0;
+
+        /// <summary>The index LOD level a preview draws (SubmitPreview): 0 the full mesh.</summary>
+        public static int PreviewLod { get; set; }
 
         /// <summary>
         /// Game-style "shadows darken ambient" weight (pbr.glsl shadow_ambient_weight), 0..1.
@@ -254,6 +665,7 @@ namespace GameEditor.Framework.Renderer.Server
             _shadowAtlas.Init();
             _cubeShadows.Init();
             _shadowPass.Init();
+            _shadowPass.Resize(_shadowAtlas.SliceSize, _cubeShadows.FaceSize);   // a size set before Init (G8.5)
             _shadowDebugPass.Init();
             _tonemapPass.Init();
             _skyboxPass.Init();
@@ -307,9 +719,16 @@ namespace GameEditor.Framework.Renderer.Server
             EventBus.EntityDestroyed -= ForgetEntity;
             EventBus.SceneLoaded -= AttachSceneNodeAnimations;
             _initialized = false;
+            Text3DRenderer.Shutdown();
+            ScriptLinesRenderer.Shutdown();
+            _clusterData?.Dispose();
+            _clusterData = null;
             _instanceBuf.Dispose();
+            Sprites2D.SpriteRenderSystem.Shutdown();
             _transmissionInstanceBuf.Dispose();
             _screenCopyPass.Shutdown();
+            _fxaaPass.Shutdown();
+            _fxaaTarget.Destroy();
             DestroyScreenCopy();
             if (_screenSampler.id != 0) { sg_destroy_sampler(_screenSampler); _screenSampler = default; }
             _matReg.Shutdown();
@@ -318,6 +737,8 @@ namespace GameEditor.Framework.Renderer.Server
             _shadowPass.Shutdown();
             _shadowDebugPass.Shutdown();
             _tonemapPass.Shutdown();
+            foreach (var b in _bloomOf.Values) b.Shutdown();
+            _bloomOf.Clear();
             _skyboxPass.Shutdown();
             _cubeShadows.Shutdown();
             _shadowAtlas.Shutdown();
@@ -390,21 +811,42 @@ namespace GameEditor.Framework.Renderer.Server
                 () => { onComplete?.Invoke(); AttachSceneNodeAnimations(); });
         }
 
+        /// <summary>
+        /// Reads a glTF/GLB again and replaces, key for key, the meshes, materials and textures loaded from it
+        /// (<see cref="GameEditor.Framework.Assets.AssetLibrary.ReimportGltf"/>). <paramref name="onComplete"/>:
+        /// whether the file was read, and the mesh keys it no longer has.
+        /// </summary>
+        public static void ReimportGltfAsync(string assetsRelativePath, Action<bool, IReadOnlyList<string>>? onComplete = null)
+        {
+            if (!_initialized) { onComplete?.Invoke(false, Array.Empty<string>()); return; }
+            GameEditor.Framework.Renderer.Server.Assets.GltfImporter.ReimportAsync(
+                assetsRelativePath, _meshReg, _matReg, _texCache, ECSWorld.Instance,
+                (ok, lost) => { onComplete?.Invoke(ok, lost); AttachSceneNodeAnimations(); });
+        }
+
         // ── Frame loop ───────────────────────────────────────────────────────────────────
 
         public static void BeginFrame()
         {
             if (!_initialized) return;
             _instanceBuf.BeginFrame();
+            _shadowPass.BeginFrame();   // its instanced casters' buffer, appended to anew
+            Sprites2D.SpriteRenderSystem.BeginFrame();
             _skinnedInstanceBuf.BeginFrame();
             _transmissionInstanceBuf.BeginFrame();
             _animationFrame++;
             // Advance rigid/node animations (e.g. watch hands) into their entity Transforms BEFORE
             // SubmitView reads them. Once per CPU frame regardless of view count.
             UpdateNodeAnimations();
-            _lightBuf.Reset();
+            Text3DRenderer.Prepare(ECSWorld.Instance);   // G8.4: the texts that changed, drawn into their textures (no pass open)
+            // G8.10: the shader graphs' Time in edit mode (in Play the game's update moves it: GraphClock.Advance).
+            if (Scene.SceneManager.PlayMode == PlayModeState.Stopped) GameEditor.Framework.Renderer.Server.Materials.Graph.GraphClock.Advance(Math.Min(Sokol.SApp.sapp_frame_duration(), 0.1));
+            if (!PostEffects.Bloom.On)                     // G8.9a: bloom off - its targets freed
+                foreach (var b in _bloomOf.Values) if (b.LiveImages > 0) b.Free();
+            _lightBuf.Reset(); _lightsVersion++;
             _stats.Reset();
             _drawCount = 0;
+            _probeSlotCount = 0;
             FrameProfiler.BeginFrame();
         }
 
@@ -415,9 +857,11 @@ namespace GameEditor.Framework.Renderer.Server
             // Advance skinned animators BEFORE the shadow pass so skinned casters write the current
             // pose into the shadow maps; the color pass (SubmitView) then reads the same pose.
             UpdateSkinnedAnimators(ECSWorld.Instance);
+            Scene.WorldParticles.GatherMeshes();         // the mesh particles cast shadows this frame (G8.8 Q6)
 
+            Diagnostics.FrameDebugger.Pass = "Shadows";
             FrameProfiler.Begin(FrameProfiler.Zone.ShadowPass);
-            CollectLightsAndShadows(ECSWorld.Instance, in viewProj, renderShadowPasses: true, csm);
+            CollectLightsAndShadows(ECSWorld.Instance, in viewProj, renderShadowPasses: true, csm, forDrawing: false);
             FrameProfiler.End(FrameProfiler.Zone.ShadowPass);
         }
 
@@ -444,11 +888,57 @@ namespace GameEditor.Framework.Renderer.Server
         /// opaque scene, which the swapchain backbuffer cannot provide). Call inside the swapchain
         /// <c>sg_begin_pass / sg_end_pass</c>; draw 2D/UI overlays after it.
         /// </summary>
-        public static void BlitToSwapchain(sg_view sceneColorView)
+        public static void BlitToSwapchain(sg_view sceneColorView, int dstWidth, int dstHeight)
         {
             if (!_initialized) return;
-            _screenCopyPass.RenderToSwapchain(sceneColorView);
+            _screenCopyPass.RenderToSwapchain(sceneColorView, dstWidth, dstHeight);
         }
+
+        /// <summary>
+        /// <see cref="BlitToSwapchain(sg_view, int, int)"/> through FXAA (G8.9c): the scene target (<paramref name="srcW"/> ×
+        /// <paramref name="srcH"/>) over the whole swapchain (<paramref name="dstW"/> × <paramref name="dstH"/>), its edges
+        /// smoothed. Inside the swapchain's pass, before the game's UI.
+        /// </summary>
+        public static void BlitToSwapchainFxaa(sg_view sceneColorView, int srcW, int srcH, int dstW, int dstH)
+        {
+            if (!_initialized) return;
+            _fxaaPass.RenderToSwapchain(sceneColorView, srcW, srcH, dstW, dstH);
+            FxaaFrames++;
+        }
+
+        /// <summary>
+        /// A view's picture through FXAA (G8.9c; the editor's Game view): into a target of its own, then copied back. Outside
+        /// any pass. Its target is freed when no FXAA is asked for a while (<see cref="FreeFxaa"/>).
+        /// </summary>
+        public static void ApplyFxaa(OffscreenTarget view)
+        {
+            if (!_initialized || !view.IsValid) return;
+            if (!_fxaaTarget.IsValid || _fxaaTarget.Width != view.Width || _fxaaTarget.Height != view.Height)
+                _fxaaTarget.Create(view.Width, view.Height);
+            sg_begin_pass(new sg_pass
+            {
+                attachments = { colors = { [0] = _fxaaTarget.ColorAttView } },
+                action = { colors = { [0] = new sg_color_attachment_action { load_action = sg_load_action.SG_LOADACTION_DONTCARE, store_action = sg_store_action.SG_STOREACTION_STORE } } },
+                label = "fxaa-pass",
+            });
+            _fxaaPass.Render(view.TexView, view.Width, view.Height);
+            sg_end_pass();
+            sg_begin_pass(new sg_pass
+            {
+                attachments = { colors = { [0] = view.ColorAttView } },
+                action = { colors = { [0] = new sg_color_attachment_action { load_action = sg_load_action.SG_LOADACTION_DONTCARE, store_action = sg_store_action.SG_STOREACTION_STORE } } },
+                label = "fxaa-copy-back",
+            });
+            _screenCopyPass.Render(_fxaaTarget.TexView);
+            sg_end_pass();
+            FxaaFrames++;
+        }
+
+        /// <summary>The editor's FXAA target freed (its Game view's camera has none).</summary>
+        public static void FreeFxaa() { if (_fxaaTarget.IsValid) _fxaaTarget.Destroy(); }
+
+        /// <summary>Frames drawn through FXAA so far (a game's copy or the Game view's): for the checks.</summary>
+        public static int FxaaFrames { get; private set; }
 
         /// <summary>
         /// True when an <b>active and visible</b> mesh actually uses a transmissive
@@ -486,6 +976,14 @@ namespace GameEditor.Framework.Renderer.Server
             }
         }
 
+        /// <summary>
+        /// How many shader families (a shader and its pipelines) have been made: each is made by the first draw that
+        /// needs it, so a scene with no meshes makes none. <see cref="ShaderVariantCache.LowTier"/> tells which kind.
+        /// </summary>
+        public static int ShaderFamiliesMade => _shaderCache.FamiliesMade;
+        /// <summary>The shader families made so far, by name ("pbr", "pbr-clustered", ...).</summary>
+        public static IEnumerable<string> ShaderFamilyNames => _shaderCache.MadeNames;
+
         /// <summary>When true, <see cref="RenderSkybox"/> draws the IBL environment cubemap.</summary>
         public static bool ShowSkybox { get; set; } = true;
 
@@ -495,14 +993,20 @@ namespace GameEditor.Framework.Renderer.Server
         /// No-op when no environment is loaded or <see cref="ShowSkybox"/> is false.
         /// Tonemap matches the PBR forward path (ACES Narkowicz, exposure 1) for an LDR target.
         /// </summary>
-        public static void RenderSkybox(in Matrix4x4 viewProj, bool offscreen = true)
+        public static void RenderSkybox(in Matrix4x4 viewProj, bool offscreen = true, bool hdr = false)
         {
             if (!_initialized || !ShowSkybox) return;
             if (_environment is { IsLoaded: true } env)
-                _skyboxPass.Render(in viewProj, env, offscreen, exposure: 1f, tonemapType: 1);
+                _skyboxPass.Render(in viewProj, env, offscreen, exposure: FallbackExposure,
+                                   tonemapType: Tonemapping == TonemapMode.Aces && Fallback ? 2 : Tonemapping == TonemapMode.Neutral && Fallback ? 4 : 0,
+                                   hdr: hdr);   // the curve: the tonemap pass's (HDR), or the fallback's, or none
         }
 
         // ── Environment authoring ─────────────────────────────────────────────────────────
+
+        /// <summary>The current environment's diffuse light as harmonics (null: none yet) - the lightmap baker's sky for a
+        /// cubemap environment (M8a).</summary>
+        public static AmbientSH? EnvironmentAmbient => _environment?.Ambient;
 
         /// <summary>The settings backing the current environment (copy; safe to mutate).</summary>
         public static EnvironmentSettings CurrentEnvironmentSettings
@@ -528,6 +1032,7 @@ namespace GameEditor.Framework.Renderer.Server
             {
                 _environment.Intensity = settings.Intensity;
                 _environment.Rotation  = Matrix4x4.CreateRotationY(rotRad);
+                UpdateAmbient();
                 return;
             }
 
@@ -561,6 +1066,7 @@ namespace GameEditor.Framework.Renderer.Server
                 _pbrIblLogCount = 0;
                 Logger.Info("[IBL] environment set to skybox cubemap");
             });
+            UpdateAmbient();
         }
 
         private static void SwapEnvironment(EnvironmentMap env)
@@ -568,8 +1074,63 @@ namespace GameEditor.Framework.Renderer.Server
             var old = _environment;
             _environment = env;
             old?.Dispose();
+            UpdateAmbient();
         }
 
+        private static void UpdateAmbient()
+        {
+            Array.Clear(_ambientSky);
+            var s = _envSettings;
+            if (s == null) return;
+            float e = s.AmbientEnergy;
+            switch (s.Ambient)
+            {
+                case AmbientSource.Color:
+                    _ambientConst     = s.AmbientColor * e;
+                    _pbrAmbientParams = new Vector4(0f, _ambientConst.X, _ambientConst.Y, _ambientConst.Z);
+                    break;
+                case AmbientSource.Disabled:
+                    _ambientConst     = Vector3.Zero;
+                    _pbrAmbientParams = Vector4.Zero;
+                    break;
+                default:
+                    _pbrAmbientParams = new Vector4(e, 0f, 0f, 0f);
+                    if (_environment?.Ambient is { } sky)
+                    {
+                        _ambientConst = Vector3.Zero;
+                        var rotated = sky.Rotated(_environment.Rotation);
+                        rotated.Pack(_ambientSky, _environment.Intensity * e * BlinnSkyAmbientScale);
+                        _particleSky = rotated; _particleSkyScale = _environment.Intensity * e * BlinnSkyAmbientScale;
+                        return;
+                    }
+                    else _ambientConst = new Vector3(0.1f, 0.1f, 0.1f);
+                    break;
+            }
+            _particleSky = null;
+        }
+
+        // Lit particles (G8.8 Q6): the sky's ambient as harmonics (null: the ambient colour), the main directional light.
+        private static AmbientSH? _particleSky;
+        private static float _particleSkyScale;
+        private static Vector3 _mainLightDir = -Vector3.UnitY, _mainLightColor;
+
+        /// <summary>
+        /// The light on a surface facing <paramref name="normal"/> (G8.8 Q6, lit particles): the scene's ambient there (the sky's
+        /// harmonics, or the ambient colour) plus its main directional light (the strongest, as last gathered) times n·l.
+        /// </summary>
+        public static Vector3 ParticleLight(Vector3 normal)
+        {
+            Vector3 ambient = _particleSky != null ? Vector3.Max(Vector3.Zero, _particleSky.Evaluate(normal) * _particleSkyScale) : _ambientConst;
+            return ambient + _mainLightColor * MathF.Max(0f, Vector3.Dot(normal, -_mainLightDir));
+        }
+
+        /// <summary>The sprites drawn for the last view, and the draw calls they took (a run of sprites of one image is one).</summary>
+        public static (int Sprites, int DrawCalls) SpriteStats => (Sprites2D.SpriteRenderSystem.LastSprites, Sprites2D.SpriteRenderSystem.LastDrawCalls);
+
+        /// <summary>
+        /// Draws a view of the world into the pass that is open: the meshes, then the sprites (back to front,
+        /// tested against the meshes' depth).
+        /// </summary>
         public static void SubmitView(
             in Matrix4x4 viewProj,
             PipelineFlags basePipelineFlags = PipelineFlags.OffscreenRt,
@@ -578,6 +1139,28 @@ namespace GameEditor.Framework.Renderer.Server
             CsmCamera? csm = null)
         {
             if (!_initialized) return;
+            _hdrPass = (basePipelineFlags & PipelineFlags.Hdr) != 0;
+            SubmitMeshes(in viewProj, basePipelineFlags, viewIndex, allowShadowPassRendering, csm);
+            // Into an HDR target the sprites are not drawn here: they come after the tone curve (DrawSprites, G8.3 —
+            // their batch draws into RGBA8 targets only).
+            if (!_hdrPass)
+            {
+                Sprites2D.SpriteRenderSystem.Draw(ECSWorld.Instance, in viewProj, (basePipelineFlags & PipelineFlags.OffscreenRt) != 0);
+                Text3DRenderer.Draw(ECSWorld.Instance, in viewProj, (basePipelineFlags & PipelineFlags.OffscreenRt) != 0);
+                if (DrawScriptLines && (basePipelineFlags & PipelineFlags.OffscreenRt) != 0) ScriptLinesRenderer.Draw(in viewProj);
+            }
+        }
+
+        private static void SubmitMeshes(
+            in Matrix4x4 viewProj,
+            PipelineFlags basePipelineFlags,
+            int viewIndex,
+            bool allowShadowPassRendering,
+            CsmCamera? csm)
+        {
+            // The projection's vertical scale (1 / tan(fov/2)): the length of the view-projection's Y column (the view is a
+            // rotation) - the index LODs' errors are measured on the screen with it .
+            float cotHalfFov = MathF.Sqrt(viewProj.M12 * viewProj.M12 + viewProj.M22 * viewProj.M22 + viewProj.M32 * viewProj.M32);
             var world = ECSWorld.Instance;
 
             // Per-view: deferred transmission (refractive) draws are collected during extraction
@@ -586,26 +1169,28 @@ namespace GameEditor.Framework.Renderer.Server
 
             // Camera position is required for light importance ranking.
             Matrix4x4.Invert(viewProj, out var invVP);
-            var cameraPos = new Vector3(invVP.M41, invVP.M42, invVP.M43);
+            var cameraPos = EyeOf(in invVP);
 
             // ── 1. Collect lights and shadow matrices ───────────────────────────────────
             // Re-derives the same CSM cascades RenderShadowMaps computed (cheap, no re-render),
             // so the color pass binds matching cascade VPs + split depths.
 
             CollectLightsAndShadows(world, in viewProj, allowShadowPassRendering, csm);
+            if ((uint)viewIndex < (uint)_viewLighting.Length) _viewLighting[viewIndex] = (ViewIsClustered, ViewLights);
 
             // ── 1b. Skinned characters (GPU skinning) ────────────────────────────────────
             // Drawn here, before the static-mesh early-returns below, so a scene with ONLY a
             // rigged character still renders. Opaque + depth-tested, so order vs. static is free.
-            DrawSkinnedEntities(world, in viewProj, cameraPos, basePipelineFlags);
+            if (!_preview) DrawSkinnedEntities(world, in viewProj, cameraPos, basePipelineFlags);
 
             // ── 2. Extract draw commands ──────────────────────────────────────────────────
 
             FrameProfiler.Begin(FrameProfiler.Zone.EcsExtract);
             _drawCount = 0;
+            _probeSlotCount = 0;
             // Gate per-entity TryGetComponent<LodGroup> behind a cheap per-frame archetype check
             // so non-LOD scenes pay nothing for this feature on the hot path.
-            bool anyLodGroups = world.HasAnyComponent<LodGroup>();
+            bool anyLodGroups = !_preview && world.HasAnyComponent<LodGroup>();
             // Resolve this view's LOD-history bucket ONCE, with the view-index bounds check
             // here rather than per entity in the loop. A stray viewIndex yields a null bucket,
             // so the entity simply renders without LOD history (LOD 0) instead of faulting.
@@ -613,6 +1198,7 @@ namespace GameEditor.Framework.Renderer.Server
                 anyLodGroups && (uint)viewIndex < (uint)_prevLodLevel.Length
                     ? _prevLodLevel[viewIndex]
                     : null;
+            if (!_preview)
             foreach (var row in world.Query<ActiveFlag, MeshRenderer, Transform>()
                                      .EnumerateWithEntities<ActiveFlag, MeshRenderer, Transform>())
             {
@@ -624,6 +1210,18 @@ namespace GameEditor.Framework.Renderer.Server
 
                 MeshResource? meshRes = _meshReg.GetByPath(mr.MeshPath);
                 if (meshRes == null) continue;
+                // M8a: a lightmapped entity draws its own mesh (the same shape, its lightmap UV in texcoord_1)
+                bool lightmapped = false;
+                int lmPage = -1;
+                Vector3 lmSt = default;
+                if (mr.ContributeGI && GI.Lightmaps.Active && GI.Lightmaps.Lookup((int)world.GetSceneId(row.Entity), out var lit, out lmPage, out lmSt))
+                {
+                    lightmapped = true;
+                    for (int s = 0; s < lit.SubMeshes.Length && s < meshRes.SubMeshes.Length; s++)
+                        if (lit.SubMeshes[s].MaterialKey.Length == 0 && meshRes.SubMeshes[s].MaterialKey.Length > 0)
+                            lit.SubMeshes[s].MaterialKey = meshRes.SubMeshes[s].MaterialKey;   // the source's materials
+                    meshRes = lit;
+                }
 
                 bool disableSubMeshMaterial = string.Equals(
                     mr.MaterialPath,
@@ -671,6 +1269,15 @@ namespace GameEditor.Framework.Renderer.Server
                 int lodIndex = LodSelector.Pick(worldRadius, dist, prevLod, lodGroup);
                 if (lodIndex == LodSelector.Skip) { _stats.Culled++; continue; }
 
+                // a mesh with index LODs and no LOD Group - the coarsest level whose error, as
+                // the camera sees it, is under the quality level's pixels. A lightmapped entity keeps its full mesh.
+                if (!lodGroup.HasValue && !lightmapped && meshRes.HasIndexLods)
+                {
+                    float localRadius = meshRes.LocalBounds.Extents.Length();
+                    lodIndex = MeshLodPicker.Pick(meshRes, localRadius > 0f ? worldRadius / localRadius : 1f, dist, cotHalfFov);
+                    if (lodIndex > 0) { _stats.IndexLodDraws++; _stats.IndexLodMax = Math.Max(_stats.IndexLodMax, lodIndex); }
+                }
+
                 // Update per-view, per-entity hysteresis state (only when entity has a LodGroup;
                 // lodGroup.HasValue implies lodHistory != null — it was only set inside the guard).
                 if (lodHistory != null && lodGroup.HasValue && prevLod != lodIndex)
@@ -679,12 +1286,79 @@ namespace GameEditor.Framework.Renderer.Server
                     _stats.LodSwitches++;
                 }
 
-                ushort lodMask = (ushort)(drawFlags | (ushort)(lodIndex & 0xF));
-                _cmds[_drawCount]    = new DrawCommand(meshRes.Id, matId, lodMask, 0, (uint)entity.GetHashCode(), worldAabb.Center, worldRadius);
+                // Phase H E6: the level's own mesh (a lightmapped entity keeps its own: only it has the lightmap's UV).
+                int lodBits = lodIndex;
+                if (lodGroup is { } lg && !lightmapped && (uint)lodIndex < (uint)lg.Levels.Length
+                    && lg.Levels[lodIndex].Mesh is { Length: > 0 } levelMesh && _meshReg.GetByPath(levelMesh) is { } levelRes)
+                {
+                    meshRes = levelRes;
+                    // The level is its own mesh: the draw walk must not also take one of that mesh's index LODs by this number.
+                    if (levelRes.HasIndexLods) lodBits = 0;
+                }
+                ushort lodMask = (ushort)(drawFlags | (ushort)(lodBits & 0xF));
+                // M8b: not lightmapped, with probes baked: its light from the probes at its centre (drawn on its own)
+                ushort probe = !lightmapped && GI.Lightmaps.HasProbes ? ProbeSlot(worldAabb.Center) : (ushort)0;
+                // M8c: without a probe slot, the reflection probe it reflects keeps its group apart (0x8000 + probe)
+                if (probe == 0 && GI.ReflectionProbes.Count > 0 && GI.ReflectionProbes.Choose(worldAabb.Center) is int rp and >= 0)
+                    probe = (ushort)(0x8000 | rp);
+                _cmds[_drawCount]    = new DrawCommand(meshRes.Id, matId, lodMask, probe, (uint)entity.GetHashCode(), worldAabb.Center, worldRadius);
+                // instanced lightmaps: its UV's place on its page in the model's spare column (an affine model has 0 there;
+                // the shaders read it and clear it)
+                Matrix4x4 instModel = model;
+                if (lightmapped) { instModel.M14 = lmSt.X; instModel.M24 = lmSt.Y; instModel.M34 = lmSt.Z; }
+                _cmdLmPage[_drawCount] = lightmapped ? lmPage + 1 : 0;
                 _cpuInst[_drawCount] = new InstanceData(
-                    in model,
+                    in instModel,
                     new Vector4(1f, 1f, 1f, mr.ReceivesShadows ? 1f : 0f));
                 _drawCount++;
+            }
+
+            // Mesh particles (G8.8 Q6): drawn as the scene's meshes - culled, sorted, lit, shadowed - their colour the tint.
+            // §9.2: a preview's draws (its mesh's own materials, or the one given), none of the scene's.
+            for (int d = 0; d < _previewCount && _drawCount < RenderingConstants.MAX_DRAWS; d++)
+            {
+                ref readonly var pd = ref _previewDraws[d];
+                MeshResource? meshRes = _meshReg.GetByPath(pd.Mesh);
+                if (meshRes == null) continue;
+                ushort matId = 0;
+                if (!string.IsNullOrEmpty(pd.Material))
+                {
+                    matId = _matReg.GetIdByKey(pd.Material);
+                    if (matId == 0) matId = _matReg.GetFirstIdByMtlFile(pd.Material);
+                }
+                Matrix4x4 pm = pd.Model;
+                Aabb box = meshRes.LocalBounds.Transform(pm);
+                ushort previewLod = meshRes.HasIndexLods ? (ushort)(Math.Clamp(PreviewLod, 0, Math.Min(15, meshRes.LodSlots.Length))) : (ushort)0;
+                _cmds[_drawCount]    = new DrawCommand(meshRes.Id, matId, previewLod, 0, 0x40000000u | (uint)d, box.Center, box.Extents.Length());
+                _cmdLmPage[_drawCount] = 0;
+                _cpuInst[_drawCount] = new InstanceData(in pm, new Vector4(1f, 1f, 1f, 0f));
+                _drawCount++;
+            }
+
+            int meshBatches = _preview ? 0 : Scene.WorldParticles.GatherMeshes();
+            var batches = Scene.WorldParticles.MeshBatches;
+            var meshParticles = Scene.WorldParticles.Meshes;
+            for (int b = 0; b < meshBatches && _drawCount < RenderingConstants.MAX_DRAWS; b++)
+            {
+                var batch = batches[b];
+                MeshResource? meshRes = _meshReg.GetByPath(batch.Mesh);
+                if (meshRes == null) continue;
+                ushort matId = 0;
+                if (!string.IsNullOrEmpty(batch.Material))
+                {
+                    matId = _matReg.GetIdByKey(batch.Material);
+                    if (matId == 0) matId = _matReg.GetFirstIdByMtlFile(batch.Material);
+                }
+                for (int k = batch.Start; k < batch.Start + batch.Count && _drawCount < RenderingConstants.MAX_DRAWS; k++)
+                {
+                    ref readonly var mp = ref meshParticles[k];
+                    Matrix4x4 pm = mp.Model;
+                    Aabb box = meshRes.LocalBounds.Transform(pm);
+                    _cmds[_drawCount]    = new DrawCommand(meshRes.Id, matId, 0, 0, 0x80000000u | (uint)k, box.Center, box.Extents.Length());
+                    _cmdLmPage[_drawCount] = 0;
+                    _cpuInst[_drawCount] = new InstanceData(in pm, new Vector4(mp.Tint.X, mp.Tint.Y, mp.Tint.Z, 1f));
+                    _drawCount++;
+                }
             }
 
             FrameProfiler.End(FrameProfiler.Zone.EcsExtract);
@@ -705,6 +1379,9 @@ namespace GameEditor.Framework.Renderer.Server
             // behind a blended one (drawn earlier, depth-write off) re-writes depth+colour over it.
             // Within transparent, far→near (back-to-front) is required for correct alpha blending.
 
+            AssignObjectLights(visibleCount);   // Forward: each object's lights (PerObjectLights)
+            if ((uint)viewIndex < (uint)_viewLightSets.Length) _viewLightSets[viewIndex] = _lightSets.Count - 1;
+            if ((uint)viewIndex < (uint)_viewSunShadow.Length) _viewSunShadow[viewIndex] = (_shadowmaskView, _sunShadowDraws, _csmCascadeCount);
             FrameProfiler.Begin(FrameProfiler.Zone.Sort);
             for (int j = 0; j < visibleCount; j++)
             {
@@ -746,7 +1423,8 @@ namespace GameEditor.Framework.Renderer.Server
                 }
                 else
                 {
-                    _sortKeys[idx] = opaqueKey;
+                    _sortKeys[idx] = opaqueKey | ((ulong)(_cmdLightSet[idx] & 0xFFFF) << 32)   // one light set's draws together
+                                   | ((ulong)(_cmdLmPage[idx] & 0x7FFF) << 48);                  // ... and one lightmap page's
                 }
                 _sortOrder[j] = idx;
             }
@@ -780,7 +1458,9 @@ namespace GameEditor.Framework.Renderer.Server
             {
                 view_proj  = viewProj,
                 camera_pos = new Vector4(cameraPos, 1f),
-                dir_shadow_vp = _hasDirectionalShadow ? _directionalShadowViewProj : Matrix4x4.Identity,
+                // Blinn-Phong samples one map: with four cascades the last (it reaches the whole shadow distance).
+                dir_shadow_vp = !_hasDirectionalShadow ? Matrix4x4.Identity
+                              : _csmCascadeCount == CsmComputer.MaxCascades ? _csmCascadeVP[CsmComputer.MaxCascades - 1] : _directionalShadowViewProj,
             };
 
             // PBR view-constant uniform blocks. Built lazily on the first PBR group so
@@ -793,9 +1473,11 @@ namespace GameEditor.Framework.Renderer.Server
 
             // ── 6. Walk sorted groups ─────────────────────────────────────────────────────
 
+            Diagnostics.FrameDebugger.Pass = "Scene";
             FrameProfiler.Begin(FrameProfiler.Zone.DrawCalls);
             int instanceOffset = 0;
             int i = 0;
+            _mainWalk = true;
 
             while (i < submitCount)
             {
@@ -810,8 +1492,16 @@ namespace GameEditor.Framework.Renderer.Server
                        && _cmds[_sortOrder[i + groupSize]].MaterialId == curMat
                       && _cmds[_sortOrder[i + groupSize]].MeshId     == curMesh
                       && ((_cmds[_sortOrder[i + groupSize]].LodMask & DrawFlagDisableSubMeshMaterial) != 0) == disableSubMeshMaterial
-                      && (_cmds[_sortOrder[i + groupSize]].LodMask & 0x0F) == curLod)
+                      && (_cmds[_sortOrder[i + groupSize]].LodMask & 0x0F) == curLod
+                      && _cmds[_sortOrder[i + groupSize]].SortKey == _cmds[firstIdx].SortKey   // M8b: one probe light a group
+                      && _cmdLightSet[_sortOrder[i + groupSize]] == _cmdLightSet[firstIdx]      // one light set a group
+                      && _cmdLmPage[_sortOrder[i + groupSize]] == _cmdLmPage[firstIdx])         // one lightmap page a group
                     groupSize++;
+                _groupLmPage = _cmdLmPage[firstIdx] - 1;
+                int lightSet = _cmdLightSet[firstIdx];
+                _groupLightSet = lightSet;
+                if (lightSet > 0) LowTierUniforms.SetObjectLights(_lightSets[lightSet]);   // its draws: their lights only
+                else LowTierUniforms.ClearObjectLights();
 
                 Material?     mat  = _matReg.GetById(curMat);
                 MeshResource? mesh = _meshReg.GetById(curMesh);
@@ -832,6 +1522,10 @@ namespace GameEditor.Framework.Renderer.Server
                     continue;
                 }
 
+                if (mat == null && !HasSubMeshMaterial(mesh, disableSubMeshMaterial)) mat = _defaultMat;
+                // a mesh of compact vertices is drawn by the compact pipelines (its layout).
+                PipelineFlags meshFlags = mesh.Compact ? basePipelineFlags | PipelineFlags.CompactVertices : basePipelineFlags;
+
                 // ── PBR path ──────────────────────────────────────────────────────────────
                 // PBR materials are applied whole-group (no per-sub-mesh .mtl override).
                 if (mat is PbrMaterial pbrMat)
@@ -841,15 +1535,20 @@ namespace GameEditor.Framework.Renderer.Server
 
                     // Pick the shadow-receiving variant: CSM4 (4 cascades, slices 0-3) when the
                     // camera supplied frustum data, else CSM1 (single slice-0 map), else no shadow.
+                    ushort groupProbe = _cmds[firstIdx].SortKey;   // M8b: the group's probe light, if any; M8c: its reflection probe
+                    _probeOn = groupProbe != 0 && groupProbe < 0x8000;
+                    if (_probeOn) { _probeSlots.AsSpan((groupProbe - 1) * 9, 9).CopyTo(_probeSH); ProbeDraws++; }
+                    _reflIndex = (groupProbe & 0x8000) != 0 ? groupProbe & 0x7FFF
+                               : _probeOn && GI.ReflectionProbes.Count > 0 ? GI.ReflectionProbes.Choose(_cmds[firstIdx].BoundsCenter) : -1;
                     if (_csmCascadeCount == 4)
                     {
                         DrawPbrCsm4Group(pbrMat, mesh, groupSize, pbrInstByteOffset,
-                            basePipelineFlags, in viewProj, cameraPos);
+                            meshFlags, in viewProj, cameraPos);
                     }
                     else if (_hasDirectionalShadow)
                     {
                         DrawPbrCsm1Group(pbrMat, mesh, groupSize, pbrInstByteOffset,
-                            basePipelineFlags, in viewProj, cameraPos);
+                            meshFlags, in viewProj, cameraPos);
                     }
                     else
                     {
@@ -859,9 +1558,11 @@ namespace GameEditor.Framework.Renderer.Server
                                 out pbrVs, out pbrLights, out pbrCam, out pbrIbl);
                             pbrSharedBuilt = true;
                         }
-                        DrawPbrGroup(pbrMat, mesh, groupSize, pbrInstByteOffset, basePipelineFlags,
+                        DrawPbrGroup(pbrMat, mesh, groupSize, pbrInstByteOffset, meshFlags,
                             in pbrVs, in pbrLights, in pbrCam, in pbrIbl);
                     }
+                    _probeOn = false;
+                    _reflIndex = -1;
 
                     instanceOffset += groupSize;
                     i += groupSize;
@@ -871,8 +1572,8 @@ namespace GameEditor.Framework.Renderer.Server
                 bool groupAlpha = mat is BlinnPhongMaterial bpmG && bpmG.HasAlpha;
                 sg_apply_pipeline(_shaderCache.GetPipeline(
                     groupAlpha
-                        ? basePipelineFlags | PipelineFlags.AlphaBlend
-                        : basePipelineFlags));
+                        ? meshFlags | PipelineFlags.AlphaBlend
+                        : meshFlags));
 
                 // Apply VS uniforms after pipeline (required by sokol validation).
                 sg_apply_uniforms(UB_blinn_phong_vs_params, SG_RANGE(ref vsParams));
@@ -893,15 +1594,15 @@ namespace GameEditor.Framework.Renderer.Server
                     {
                         sg_apply_pipeline(_shaderCache.GetPipeline(
                             subAlpha
-                                ? basePipelineFlags | PipelineFlags.AlphaBlend
-                                : basePipelineFlags));
+                                ? meshFlags | PipelineFlags.AlphaBlend
+                                : meshFlags));
                         sg_apply_uniforms(UB_blinn_phong_vs_params, SG_RANGE(ref vsParams));
                     }
 
                     // Always apply FS uniforms per sub-mesh: each sub-mesh can have distinct
                     // Kd/Ks/Ns values from the .mtl file, independent of the group-level material.
                     BuildFsParams(bpm ?? mat, cameraPos, out var subFs);
-                    sg_apply_uniforms(UB_blinn_phong_fs_params, SG_RANGE(ref subFs));
+                    LowTierUniforms.ApplyBlinnFs(UB_blinn_phong_fs_params, in subFs, _shaderCache.CurrentLow);
 
                     sg_view  diffuse  = bpm?.DiffuseMap  ?? _texCache.PlaceholderWhite;
                     sg_view  specular = bpm?.SpecularMap ?? _texCache.PlaceholderWhite;
@@ -934,17 +1635,42 @@ namespace GameEditor.Framework.Renderer.Server
                         },
                     });
 
-                    sg_draw(0u, (uint)sub.IndexCount, (uint)groupSize);
+                    if (!Diagnostics.FrameDebugger.Enabled || Diagnostics.FrameDebugger.Draw(System.IO.Path.GetFileName(mesh.SourcePath) + " / " + (bpm ?? mat)?.Name, sub.IndexCount, groupSize, subAlpha ? "Blinn-Phong, blended" : "Blinn-Phong"))
+                        sg_draw((uint)sub.IndexStart, (uint)sub.IndexCount, (uint)groupSize);
                     _stats.DrawCalls++;
                 }
 
                 instanceOffset += groupSize;
                 i += groupSize;
             }
+            LowTierUniforms.ClearObjectLights();   // the passes after this one: every light
+            _mainWalk = false;
+            _groupLightSet = 0;
+            _groupLmPage = -1;
             FrameProfiler.End(FrameProfiler.Zone.DrawCalls);
         }
 
         public static void EndFrame() { FrameProfiler.EndFrame(); }
+
+        /// <summary>G11.3: the last committed frame's sokol stats as the profiler's counters (while it records). The stats are
+        /// turned on and off with recording.</summary>
+        public static void ReportProfilerCounters()
+        {
+            if (!_profilerHooked)
+            {
+                _profilerHooked = true;
+                Diagnostics.Profiler.StatsChanged += on => { if (on) sg_enable_stats(); else sg_disable_stats(); };
+                if (Diagnostics.Profiler.Enabled) sg_enable_stats();
+            }
+            if (!Diagnostics.Profiler.Enabled) return;
+            var st = sg_query_stats().prev_frame;
+            Diagnostics.Profiler.DrawCalls = (int)(st.num_draw + st.num_draw_ex);
+            Diagnostics.Profiler.SetPass = (int)st.num_apply_pipeline;
+            Diagnostics.Profiler.Passes = (int)st.num_passes;
+            Diagnostics.Profiler.Bindings = (int)st.num_apply_bindings;
+            Diagnostics.Profiler.UploadBytes = (long)st.size_update_buffer + st.size_append_buffer + st.size_update_image + st.size_apply_uniforms;
+        }
+        private static bool _profilerHooked;
 
         /// <summary>
         /// Draws a shadow atlas debug overlay in the bottom-right corner.
@@ -962,12 +1688,26 @@ namespace GameEditor.Framework.Renderer.Server
 
         // ── Helpers ──────────────────────────────────────────────────────────────────────
 
-        private static void CollectLightsAndShadows(ECSWorld world, in Matrix4x4 cameraViewProj, bool renderShadowPasses, CsmCamera? csm = null)
+        /// <summary>
+        /// The camera's position from its inverse view-projection: the last row over its w — the middle of the near plane,
+        /// a near distance (0.1) from the eye; an orthographic camera's w is 1. The row alone, used before G8.6, is the eye
+        /// divided by the near distance for a perspective camera (ten times as far at 0.1): the shading's view vector,
+        /// the LOD distances, the transparent order and the light ranking were all taken from there
+        /// (examples/GameEditor/docs/CAMERA_POSITION_DESIGN.md).
+        /// </summary>
+        internal static Vector3 EyeOf(in Matrix4x4 invViewProj)
+            => new Vector3(invViewProj.M41, invViewProj.M42, invViewProj.M43) / invViewProj.M44;
+
+        private static void CollectLightsAndShadows(ECSWorld world, in Matrix4x4 cameraViewProj, bool renderShadowPasses, CsmCamera? csm = null, bool forDrawing = true)
         {
             Matrix4x4.Invert(cameraViewProj, out var _invCamVP);
-            Vector3 cameraPos = new Vector3(_invCamVP.M41, _invCamVP.M42, _invCamVP.M43);
-            _lightBuf.Reset();
+            Vector3 cameraPos = EyeOf(in _invCamVP);   // for ranking the lights by distance
+            _lightBuf.Reset(); _lightsVersion++;
             _topLightCount = 0;
+            // Forward+ for this view: a perspective camera (csm), the project's path, a GPU that draws the full shaders.
+            ViewIsClustered = Path == RenderingPath.ForwardPlus && csm.HasValue && ShaderVariantCache.ClusteredAllowed;
+            if (ViewIsClustered) _clusterData ??= new ClusterData(ClusterData.MaxLightsFor(sg_query_backend()));
+            _topLightCap = Math.Clamp(MaxLights, 1, ViewIsClustered ? _clusterData!.MaxLights : RenderingConstants.MAX_LIGHTS);
             _spotShadowTopCount = 0;
             _pointShadowTopCount = 0;
             _hasDirectionalShadow = false;
@@ -981,13 +1721,29 @@ namespace GameEditor.Framework.Renderer.Server
             Light bestDirectionalShadowLight = default;
             float bestDirectionalShadowScore = float.NegativeInfinity;
             bool hasDirectionalShadowLight = false;
+            int bestDirectionalMixedId = -1;   // the sun's scene id when it is a Mixed light (the shadowmask's)
+            bool anyDirectionalLight = false;
+            float mainIntensity = 0f;                    // the strongest directional light: lit particles' (G8.8 Q6)
+            Vector3 mainDir = -Vector3.UnitY, mainColor = Vector3.Zero;
 
+            if (_preview)
+            {
+                // §9.2: a preview's one key light, no shadow (none of the scene's lights).
+                var key = new Light(Lighting.LightType.Directional, Vector3.Zero, _previewKeyLight, Vector3.One, 1.0f, 0f);
+                TryInsertTopLight(in key, float.MaxValue);
+                anyDirectionalLight = true;
+            }
+            else
             foreach (var row in world.Query<ActiveFlag, LightComponent, Transform>()
                                      .EnumerateWithEntities<ActiveFlag, LightComponent, Transform>())
             {
                 if (!row.Item1.Value.Active) continue;
                 ref readonly var lc = ref row.Item2.Value;
                 if (!lc.Enabled) continue;
+                // M8a: with a bake loaded, a Baked light is in the lightmaps and not drawn in real time (the reference
+                // editor's: moving objects get it from light probes, M8b); without one it still lights the scene.
+                if (lc.Mode == GameEditor.Framework.ECS.Components.LightMode.Baked && GI.Lightmaps.Active) continue;
+                if (lc.Type == GameEditor.Framework.ECS.Components.LightType.Directional) anyDirectionalLight = true;
                 ref readonly var lt = ref row.Item3.Value;
 
                 Matrix4x4 lightWorld = Transform.GetWorldMatrix(world, lt);
@@ -1016,23 +1772,56 @@ namespace GameEditor.Framework.Renderer.Server
                 );
                 TryInsertTopLight(in l, importance);
 
+                if (lc.Type == GameEditor.Framework.ECS.Components.LightType.Directional && lc.Intensity > mainIntensity)
+                {
+                    mainIntensity = lc.Intensity;
+                    mainDir = fwd; mainColor = lc.Color * lc.Intensity;
+                }
+
                 if (lc.CastsShadows && lc.Type == GameEditor.Framework.ECS.Components.LightType.Directional && importance > bestDirectionalShadowScore)
                 {
                     bestDirectionalShadowScore = importance;
                     bestDirectionalShadowLight = l;
                     hasDirectionalShadowLight = true;
+                    bestDirectionalMixedId = lc.Mode == GameEditor.Framework.ECS.Components.LightMode.Mixed ? (int)world.GetSceneId(row.Entity) : -1;
                 }
 
-                if (lc.CastsShadows && lc.Type == GameEditor.Framework.ECS.Components.LightType.Spot)
+                // PunctualShadows off (the quality level): spot and point lights are lit without their shadows (G8.5).
+                if (PunctualShadows && lc.CastsShadows && lc.Type == GameEditor.Framework.ECS.Components.LightType.Spot)
                 {
                     TryInsertTopSpotShadow(row.Entity, importance);
                 }
-                else if (lc.CastsShadows && lc.Type == GameEditor.Framework.ECS.Components.LightType.Point)
+                else if (PunctualShadows && lc.CastsShadows && lc.Type == GameEditor.Framework.ECS.Components.LightType.Point)
                 {
                     TryInsertTopPointShadow(row.Entity, importance);
                 }
             }
 
+            _mainLightDir = mainDir; _mainLightColor = mainColor;
+            // The particles' lights (G8.8 Q5): point lights, ranked with the scene's by the same importance - inside the quality
+            // level's light limit and Forward+'s clusters; no shadows.
+            int particleLights = _preview ? 0 : Scene.WorldParticles.GatherLights(world);
+            var lights = Scene.WorldParticles.Lights;
+            for (int pi = 0; pi < particleLights; pi++)
+            {
+                var q = lights[pi];
+                if (q.Intensity <= 0f || q.Range <= 0f) continue;
+                float importance = q.Intensity / MathF.Max(Vector3.DistanceSquared(cameraPos, q.Position), 0.01f);
+                var pl = new Light(Lighting.LightType.Point, q.Position, -Vector3.UnitY, q.Color, q.Intensity, q.Range);
+                TryInsertTopLight(in pl, importance);
+            }
+
+            if (!anyDirectionalLight && PreviewSunDirection is { } sunDir)
+            {
+                var sun = new Light(Lighting.LightType.Directional, Vector3.Zero, Vector3.Normalize(sunDir),
+                                    Vector3.One, 1f, 0f);
+                TryInsertTopLight(in sun, float.MaxValue);
+                bestDirectionalShadowLight = sun;
+                hasDirectionalShadowLight  = true;
+            }
+
+            // The sun's map slice as Blinn-Phong reads it: with four cascades the last (the whole shadow distance), else the one map.
+            int sunSlice = hasDirectionalShadowLight && csm.HasValue && EnableCsm4 ? CsmComputer.MaxCascades - 1 : 0;
             for (int li = 0; li < _topLightCount; li++)
             {
                 if (hasDirectionalShadowLight && IsSameLight(in _topLights[li], in bestDirectionalShadowLight))
@@ -1046,49 +1835,79 @@ namespace GameEditor.Framework.Renderer.Server
                         _topLights[li].Range,
                         _topLights[li].InnerAngle,
                         _topLights[li].OuterAngle,
-                        0);
+                        sunSlice);
                 }
             }
 
-            if (hasDirectionalShadowLight && csm.HasValue && EnableCsm4)
+            // The sun's maps are for this view's camera: a caster whose shadow cannot fall in it is not drawn into them.
+            if (hasDirectionalShadowLight && renderShadowPasses) _shadowPass.SetReceivers(world, _meshReg, in cameraViewProj, bestDirectionalShadowLight.Direction);
+            // Shadowmask: lightmapped surfaces take the sun's shadow from the bake; its maps hold the other casters only.
+            _shadowmaskView = Shadowmask && !_preview && hasDirectionalShadowLight && bestDirectionalMixedId >= 0
+                              && GI.Lightmaps.ShadowmaskLight == bestDirectionalMixedId;
+            _shadowPass.SkipLightmapped = _shadowmaskView;
+            int sunDraws = 0;
+            // The shadowmask holds the static casters' shadow only where nothing moves: a moving caster in the map means
+            // the map's variants (no mask in them - on a phone's GPU the mask there cost the sun's shadow 20 - 50 ms), so
+            // the map is drawn again with every caster and the view is drawn as without the mask.
+            for (int sunPass = 0; sunPass < 2; sunPass++)
             {
-                // ── CSM4: fit 4 cascades to the camera frustum, render into atlas slices 0-3 ──
-                var cc = csm.Value;
-                _csm.Compute(cc.View, cc.Proj, cc.Near, cc.Far,
-                    bestDirectionalShadowLight.Direction, ShadowAtlas.SliceSize, CsmComputer.MaxCascades);
-                for (int c = 0; c < CsmComputer.MaxCascades; c++) _csmCascadeVP[c] = _csm.CascadeVP[c];
-                _csmSplitDepths = new Vector4(_csm.SplitDepths[0], _csm.SplitDepths[1],
-                                              _csm.SplitDepths[2], _csm.SplitDepths[3]);
-                _csmCameraView             = cc.View;
-                _csmCascadeCount           = CsmComputer.MaxCascades;
-                _directionalShadowViewProj = _csmCascadeVP[0];   // blinn-phong samples slice 0 = cascade 0
-                _hasDirectionalShadow      = true;
-                if (renderShadowPasses)
+                if (hasDirectionalShadowLight && csm.HasValue && EnableCsm4)
                 {
-                    _stats.ShadowDrawCalls += _shadowPass.RenderDirectionalCsmCounted(
-                        world, _meshReg, _shadowAtlas, 0, _csmCascadeVP.AsSpan(0, CsmComputer.MaxCascades));
-                    // Skinned characters cast into the same cascades (depth LOAD, on top of statics).
-                    if (world.HasAnyComponent<Animation.SkinnedMeshRenderer>())
-                        _stats.ShadowDrawCalls += _shadowPass.RenderSkinnedDirectionalCsm(
-                            world, _shadowAtlas, 0, _csmCascadeVP.AsSpan(0, CsmComputer.MaxCascades));
+                    // ── CSM4: fit 4 cascades to the camera frustum, render into atlas slices 0-3 ──
+                    var cc = csm.Value;
+                    // Fitted to the shadow distance, not the camera's far plane (1000 m: a first cascade of ~60 m, coarse and biased).
+                    _csm.Compute(cc.View, cc.Proj, cc.Near, MathF.Max(cc.Near + 0.1f, MathF.Min(cc.Far, ShadowDistance)),
+                        bestDirectionalShadowLight.Direction, _shadowAtlas.SliceSize, CsmComputer.MaxCascades, cc.Far);
+                    for (int c = 0; c < CsmComputer.MaxCascades; c++) _csmCascadeVP[c] = _csm.CascadeVP[c];
+                    _csmSplitDepths = new Vector4(_csm.SplitDepths[0], _csm.SplitDepths[1],
+                                                  _csm.SplitDepths[2], _csm.SplitDepths[3]);
+                    _csmCameraView             = cc.View;
+                    _csmCascadeCount           = CsmComputer.MaxCascades;
+                    _directionalShadowViewProj = _csmCascadeVP[0];   // cascade 0 (Blinn-Phong takes the last: dir_shadow_vp)
+                    _hasDirectionalShadow      = true;
+                    if (renderShadowPasses)
+                    {
+                        sunDraws += _shadowPass.RenderDirectionalCsmCounted(
+                            world, _meshReg, _shadowAtlas, 0, _csmCascadeVP.AsSpan(0, CsmComputer.MaxCascades));
+                        // Skinned characters cast into the same cascades (depth LOAD, on top of statics).
+                        if (world.HasAnyComponent<Animation.SkinnedMeshRenderer>())
+                            sunDraws += _shadowPass.RenderSkinnedDirectionalCsm(
+                                world, _shadowAtlas, 0, _csmCascadeVP.AsSpan(0, CsmComputer.MaxCascades));
+                    }
                 }
-            }
-            else if (hasDirectionalShadowLight && TryComputeCasterBounds(world, out var casterMin, out var casterMax))
-            {
-                // ── CSM1: single caster-fit map (camera-independent) into atlas slice 0 ──
-                _directionalShadowViewProj = BuildDirectionalShadowViewProj(in bestDirectionalShadowLight, casterMin, casterMax);
-                _csmCascadeCount           = 1;
-                _hasDirectionalShadow      = true;
-                if (renderShadowPasses)
+                else if (hasDirectionalShadowLight && TryComputeCasterBounds(world, out var casterMin, out var casterMax))
                 {
-                    _stats.ShadowDrawCalls += _shadowPass.RenderDirectionalCounted(world, _meshReg, _shadowAtlas, 0, in _directionalShadowViewProj);
-                    if (world.HasAnyComponent<Animation.SkinnedMeshRenderer>())
-                        _stats.ShadowDrawCalls += _shadowPass.RenderSkinnedDirectionalCsm(
-                            world, _shadowAtlas, 0,
-                            System.Runtime.InteropServices.MemoryMarshal.CreateReadOnlySpan(ref _directionalShadowViewProj, 1));
+                    // ── CSM1: single caster-fit map (camera-independent) into atlas slice 0 ──
+                    _directionalShadowViewProj = BuildDirectionalShadowViewProj(in bestDirectionalShadowLight, casterMin, casterMax);
+                    _csmCascadeCount           = 1;
+                    _hasDirectionalShadow      = true;
+                    if (renderShadowPasses)
+                    {
+                        sunDraws += _shadowPass.RenderDirectionalCounted(world, _meshReg, _shadowAtlas, 0, in _directionalShadowViewProj);
+                        if (world.HasAnyComponent<Animation.SkinnedMeshRenderer>())
+                            sunDraws += _shadowPass.RenderSkinnedDirectionalCsm(
+                                world, _shadowAtlas, 0,
+                                System.Runtime.InteropServices.MemoryMarshal.CreateReadOnlySpan(ref _directionalShadowViewProj, 1));
+                    }
                 }
+                if (!(_shadowmaskView && sunDraws > 0)) break;
+                _shadowmaskView = false;
+                _shadowPass.SkipLightmapped = false;
+                sunDraws = 0;
             }
 
+            _shadowPass.SkipLightmapped = false;
+            if (renderShadowPasses)
+            {
+                _stats.ShadowDrawCalls += sunDraws;
+                _sunShadowDraws = sunDraws;
+                _sunMapEmpty = _shadowmaskView && sunDraws == 0;   // a view that only reuses the maps keeps their state
+            }
+            else _shadowmaskView = _shadowmaskView && _sunMapEmpty;
+            // No moving caster: the shadowmask is the sun's whole shadow - the view draws with the variants without its map
+            // (a phone's GPU paid most of the sun's shadow in them, not in the map).
+            if (_shadowmaskView) { _hasDirectionalShadow = false; _csmCascadeCount = 0; }
+            _shadowPass.ClearReceivers();   // the spots' and points' maps: their own range bounds them
             for (int si = 0; si < _spotShadowTopCount; si++)
             {
                 Entity sid = _spotShadowTopEntities[si];
@@ -1101,7 +1920,7 @@ namespace GameEditor.Framework.Renderer.Server
                 var spotFwd = Vector3.Normalize(new Vector3(lightWorld.M31, lightWorld.M32, lightWorld.M33));
                 float outerRad = slc.OuterAngle * (MathF.PI / 180f);
 
-                Matrix4x4 spotVp = BuildSpotShadowViewProj(spotPos, spotFwd, slc.Range, outerRad);
+                Matrix4x4 spotVp = BuildSpotShadowViewProj(spotPos, spotFwd, slc.Range, outerRad, ShadowNear(world, spotPos, slc.Range));
                 int atlasSlice = ShadowAtlas.DirectionalCascades + si;
                 if (renderShadowPasses)
                 {
@@ -1141,9 +1960,10 @@ namespace GameEditor.Framework.Renderer.Server
                 var pointPos = new Vector3(lightWorld.M41, lightWorld.M42, lightWorld.M43);
 
                 bool hasSkinnedCasters = renderShadowPasses && world.HasAnyComponent<Animation.SkinnedMeshRenderer>();
+                float pointNear = ShadowNear(world, pointPos, plc.Range);
                 for (int face = 0; face < CubeShadowArray.FacesPerLight; face++)
                 {
-                    Matrix4x4 pointFaceVp = BuildPointShadowFaceViewProj(pointPos, face, plc.Range);
+                    Matrix4x4 pointFaceVp = BuildPointShadowFaceViewProj(pointPos, face, plc.Range, pointNear);
                     if (renderShadowPasses)
                     {
                         _stats.ShadowDrawCalls += _shadowPass.RenderPointFaceCounted(world, _meshReg, _cubeShadows, pi, face, in pointFaceVp);
@@ -1172,15 +1992,78 @@ namespace GameEditor.Framework.Renderer.Server
                 }
             }
 
-            _lightBuf.Reset();
+            _lightBuf.Reset(); _lightsVersion++;
+            int maskedSun = -1;   // the shadowmask's sun among the view's lights (marked for the shaders)
             for (int li = 0; li < _topLightCount; li++)
             {
                 _lightBuf.Add(in _topLights[li]);
+                if (_shadowmaskView && maskedSun < 0 && IsSameLight(in _topLights[li], in bestDirectionalShadowLight)) maskedSun = li;
+            }
+            if (maskedSun >= 0) _lightBuf.ActiveSpan[maskedSun] = _lightBuf.ActiveSpan[maskedSun].WithShadowmask();
+
+            // Forward+: every selected light (in the order the shader reads them) into the view's cluster grid — when a
+            // view is drawn next (not for the shadow maps alone: a texture is updated once a frame).
+            if (ViewIsClustered && forDrawing)
+            {
+                var cc = csm!.Value;
+                for (int li = 0; li < _topLightCount; li++) _clusterLights[li] = new GpuLight(in _topLights[li]);
+                if (maskedSun >= 0) _clusterLights[maskedSun] = _clusterLights[maskedSun].WithShadowmask();
+                var span = new ReadOnlySpan<GpuLight>(_clusterLights, 0, _topLightCount);
+                if (_clusterData!.Builder.Build(cc.View, cc.Proj, cc.Near, cc.Far, span))
+                {
+                    _clusterView = _clusterData.Upload(span, _animationFrame);
+                    _clusterParams = new PbrClustered.pbr_clustered_pbr_cluster_params_t
+                    {
+                        cluster_view_proj = _clusterData.Builder.ViewProj,
+                        cluster_params    = _clusterData.Params,
+                    };
+                }
+                else ViewIsClustered = false;
+            }
+            ShaderVariantCache.UseClustered = ViewIsClustered;
+            ViewLights = ViewIsClustered ? _topLightCount : _lightBuf.Count;
+        }
+
+        private static readonly GpuLight[] _clusterLights = new GpuLight[MaxSelectableLights];
+        /// <summary>The lights the view drawn last is lit by (Forward: at most 32; Forward+: its limit).</summary>
+        public static int ViewLights { get; private set; }
+        private static readonly (bool Clustered, int Lights)[] _viewLighting = new (bool, int)[RenderingConstants.MAX_VIEWS];
+        private static readonly int[] _viewLightSets = new int[RenderingConstants.MAX_VIEWS];
+
+        /// <summary>A view's light sets last drawn (PerObjectLights: the objects lit by fewer than all its lights), 0: none.</summary>
+        public static int LightSetsOf(int viewIndex) => (uint)viewIndex < (uint)_viewLightSets.Length ? _viewLightSets[viewIndex] : 0;
+        private static readonly (bool, int, int)[] _viewSunShadow = new (bool, int, int)[RenderingConstants.MAX_VIEWS];
+        /// <summary>A view's sun shadow last drawn: its shadowmask in use, the draws into its real-time maps (instanced: one a
+        /// mesh a map; skinned included), the cascades its draws read (0: none - the shadowmask alone, or no sun shadow).</summary>
+        public static (bool Shadowmask, int Draws, int Cascades) SunShadowOf(int viewIndex)
+            => (uint)viewIndex < (uint)_viewSunShadow.Length ? _viewSunShadow[viewIndex] : default;
+        /// <summary>How view <paramref name="viewIndex"/> was lit when last drawn: Forward+ or Forward, and by how many lights.</summary>
+        public static (bool Clustered, int Lights) LightingOf(int viewIndex)
+            => (uint)viewIndex < (uint)_viewLighting.Length ? _viewLighting[viewIndex] : default;
+
+        // The Blinn-Phong block of the view's draws (lights, shadows, sky, camera), built once; a draw sets its material rows.
+        private static blinn_phong_fs_params_t _blinnBlock;
+        private static int _blinnBlockVersion = -1;
+        private static Vector3 _blinnBlockCam;
+
+        private static void BuildFsParams(Material? mat, Vector3 cameraPos, out blinn_phong_fs_params_t fs)
+        {
+            if (_blinnBlockVersion != _lightsVersion || _blinnBlockCam != cameraPos)
+            {
+                BuildFsBlock(null, cameraPos, out _blinnBlock);
+                _blinnBlockVersion = _lightsVersion;
+                _blinnBlockCam = cameraPos;
+            }
+            fs = _blinnBlock;
+            if (mat is BlinnPhongMaterial bpm)
+            {
+                fs.material_kd_alpha = new Vector4(bpm.DiffuseColor,  bpm.Opacity);
+                fs.material_ks_shin  = new Vector4(bpm.SpecularColor, bpm.Shininess);
             }
         }
 
-        private static void BuildFsParams(Material? mat, Vector3 cameraPos,
-                                          out blinn_phong_fs_params_t fs)
+        private static void BuildFsBlock(Material? mat, Vector3 cameraPos,
+                                         out blinn_phong_fs_params_t fs)
         {
             fs = new blinn_phong_fs_params_t();
 
@@ -1195,7 +2078,8 @@ namespace GameEditor.Framework.Renderer.Server
                 fs.material_ks_shin  = new Vector4(0f, 0f, 0f, 1f);
             }
 
-            fs.ambient_num = new Vector4(0.1f, 0.1f, 0.1f, _lightBuf.Count);
+            fs.ambient_num = new Vector4(_ambientConst, _lightBuf.Count);
+            for (int k = 0; k < _ambientSky.Length; k++) fs.ambient_sky[k] = _ambientSky[k];
             fs.cam_pos_pad = new Vector4(cameraPos, (float)ShadowQuality);
 
             int n      = _lightBuf.Count;
@@ -1286,7 +2170,7 @@ namespace GameEditor.Framework.Renderer.Server
             }
             lights.ambient_num = new Vector4(0f, 0f, 0f, n);
 
-            cam = new pbr_pbr_camera_params_t { u_Camera = cameraPos };
+            cam = new pbr_pbr_camera_params_t { u_Camera = cameraPos, u_FogDensity = PostEffects.FogDensity };
 
             // IBL view-constants. When an environment is loaded these feed the GGX-mip
             // LOD math (u_MipCount) and irradiance/specular scaling (u_EnvIntensity);
@@ -1295,7 +2179,9 @@ namespace GameEditor.Framework.Renderer.Server
             bool iblActive = _environment is { IsLoaded: true };
             ibl = new pbr_pbr_ibl_params_t
             {
+                u_FogColor          = PostEffects.FogColorPacked,   // Phase H E7: the haze
                 u_EnvIntensity      = iblActive ? _environment!.Intensity : 1f,
+                u_AmbientParams     = _pbrAmbientParams,
                 u_EnvBlurNormalized = 0f,
                 u_MipCount          = iblActive ? _environment!.MipCount : 1,
                 u_EnvRotation       = iblActive ? _environment!.Rotation : Matrix4x4.Identity,
@@ -1310,6 +2196,93 @@ namespace GameEditor.Framework.Renderer.Server
         /// PBR variant. Unset texture slots fall back to placeholders; the IBL env slots bind
         /// the placeholder cube (never sampled while use_ibl=0).
         /// </summary>
+        // ── Shader graphs (G8.10, examples/GameEditor/docs/SHADER_GRAPH_DESIGN.md) ─────────────────────────────────
+        /// <summary>The shader graphs' Time (Materials.Graph.GraphClock).</summary>
+        public static float GraphTime => (float)GameEditor.Framework.Renderer.Server.Materials.Graph.GraphClock.Time;
+        /// <summary>Draws made with a shader graph's pipeline so far (for the checks).</summary>
+        public static int GraphDraws { get; private set; }
+
+        // A material's graph pipeline for a static mesh, or default (no graph, or its shader could not be made: the
+        // engine's shader draws it).
+        // ── Light probes (M8b, docs BAKED_GI_DESIGN.md §4) ───────────────────────────────────────────────────
+        // The light of the probes around the object drawn next (set per draw: a probe-lit group, a character); off:
+        // the sky's diffuse light.
+        private static bool _probeOn;
+        private static readonly Vector4[] _probeSH = new Vector4[9];
+        /// <summary>Draws lit by the baked probes so far: objects' groups, characters (a check reads the change, M8b).</summary>
+        public static long ProbeDraws { get; private set; }
+        public static long ProbeCharacterDraws { get; private set; }
+        // A frame's probe-lit draws: their light, 9 vec4 each; a draw's DrawCommand.SortKey is its slot + 1 (0: none).
+        private static readonly Vector4[] _probeSlots = new Vector4[RenderingConstants.MAX_DRAWS * 9];
+        private static int _probeSlotCount;
+
+        private static ushort ProbeSlot(Vector3 at)
+        {
+            if (_probeSlotCount >= RenderingConstants.MAX_DRAWS || !GI.Lightmaps.SampleProbes(at, _probeSlots.AsSpan(_probeSlotCount * 9, 9))) return 0;
+            return (ushort)(++_probeSlotCount);
+        }
+        private const int ProbeBytes = 9 * 16;
+
+        // Applies an IBL block with the current probe light in its last 9 vec4 (u_ProbeSH: the block's last member in
+        // every PBR variant).
+        // ── Reflection probes (M8c, docs BAKED_GI_DESIGN.md §4.4): the probe the object drawn next reflects (-1: the sky)
+        private static int _reflIndex = -1;
+
+        private static sg_view GgxEnv(bool iblActive)
+            => _reflIndex >= 0 ? GI.ReflectionProbes.View(_reflIndex) : iblActive ? _environment!.SpecularCubeView : _texCache.PlaceholderCube;
+
+        private static unsafe void ApplyIbl<T>(int slot, ref T ibl) where T : unmanaged
+        {
+            fixed (T* p = &ibl)
+            {
+                var dst = new Span<Vector4>((byte*)p + sizeof(T) - ProbeBytes, 9);
+                if (_probeOn) _probeSH.AsSpan().CopyTo(dst);
+                else dst.Clear();
+                // the reflection probe's box, capture point and cube (u_ReflBoxMin / Max / Pos, just before u_ProbeSH); its
+                // intensity, mip count and no turning (u_EnvIntensity @0, u_MipCount @8, u_EnvRotation @16: the sky's otherwise)
+                var refl = new Span<Vector4>((byte*)p + sizeof(T) - ProbeBytes - 48, 3);
+                if (_reflIndex >= 0)
+                {
+                    var d = GI.ReflectionProbes.Data(_reflIndex);
+                    refl[0] = new Vector4(d.Min, d.BoxProjection ? 1f : 0f);
+                    refl[1] = new Vector4(d.Max, 0f);
+                    refl[2] = new Vector4(d.Position, 1f);
+                    *(float*)p = d.Intensity;
+                    *(int*)((byte*)p + 8) = GI.ReflectionProbes.MipCount(_reflIndex);
+                    *(Matrix4x4*)((byte*)p + 16) = Matrix4x4.Identity;
+                }
+                else refl.Clear();
+                sg_apply_uniforms(slot, new sg_range { ptr = p, size = (nuint)sizeof(T) });
+            }
+        }
+
+        private static sg_pipeline GraphPipeline(PbrMaterial mat, int cascades, PipelineFlags pf, out string variant)
+        {
+            variant = "";
+            if (mat.Graph?.Source is not { } src) return default;
+            return _shaderCache.GetGraphPipeline(src, cascades, pf, out variant);
+        }
+
+        // The material block of a graph's shader: the engine's block, then graph_params (8 vec4: the properties and, in
+        // [7].x, the time) where the graph's shader says it is.
+        private static unsafe void ApplyGraphMaterial<T>(int slot, ref T block, Materials.Graph.GraphBinding graph, string variant) where T : unmanaged
+        {
+            var (offset, size) = graph.Source!.GraphParams(variant, sg_query_backend());
+            if (offset < 0 || size < offset + 128 || size > 4096)
+            {
+                sg_apply_uniforms(slot, SG_RANGE(ref block));
+                return;
+            }
+            byte* buf = stackalloc byte[size];
+            new Span<byte>(buf, size).Clear();
+            int head = Math.Min(sizeof(T), offset);
+            fixed (T* b = &block) Buffer.MemoryCopy(b, buf, size, head);
+            graph.Params[28] = GraphTime;
+            fixed (float* p = graph.Params) Buffer.MemoryCopy(p, buf + offset, size - offset, 128);
+            sg_apply_uniforms(slot, new sg_range { ptr = buf, size = (nuint)size });
+            GraphDraws++;
+        }
+
         private static void DrawPbrGroup(
             PbrMaterial mat, MeshResource mesh, int groupSize, int instanceByteOffset,
             PipelineFlags basePipelineFlags,
@@ -1322,7 +2295,8 @@ namespace GameEditor.Framework.Renderer.Server
             PipelineFlags pf = basePipelineFlags;
             if (mat.DoubleSided) pf |= PipelineFlags.DoubleSided;
             if (blend)           pf |= PipelineFlags.AlphaBlend;
-            sg_apply_pipeline(_shaderCache.GetPbrPipeline(pf));
+            var graphPipe = GraphPipeline(mat, 0, pf, out string graphVariant);   // G8.10: a shader graph's, if the material has one
+            sg_apply_pipeline(graphPipe.id != 0 ? graphPipe : _shaderCache.GetPbrPipeline(pf));
 
             var matParams = new pbr_pbr_material_params_t
             {
@@ -1370,19 +2344,29 @@ namespace GameEditor.Framework.Renderer.Server
             };
 
             bool iblActive = _environment is { IsLoaded: true };
+            // M8a: a lightmapped entity's own mesh is on a lightmap page: its light from there (docs BAKED_GI_DESIGN.md §3.5)
+            int lmPage = _groupLmPage;   // the group's lightmap page (its draws share it)
+            sg_view lmLight = lmPage >= 0 ? GI.Lightmaps.LightView(lmPage) : _texCache.PlaceholderBlack;
+            sg_view lmDir   = lmPage >= 0 && GI.Lightmaps.Directional ? GI.Lightmaps.DirectionView(lmPage) : _texCache.PlaceholderWhite;
+            sg_view lmMask  = lmPage >= 0 ? GI.Lightmaps.MaskView(lmPage) : _texCache.PlaceholderWhite;
             var flags = new pbr_pbr_rendering_flags_t
             {
-                use_ibl             = iblActive ? 1 : 0,
+                use_ibl             = UseIbl(iblActive),
                 use_punctual_lights = 1,
                 alphamode           = mat.AlphaMode,
-                linear_output       = 0,      // LDR RGBA8 target → tonemap + sRGB in-shader
-                ambient_strength    = 0.4f,   // dielectric diffuse ambient (pbr.glsl:489) + IBL-off fallback
+                linear_output       = _hdrPass ? 1 : 0,
+                tonemap_type        = FallbackType,
+                tonemap_exposure    = FallbackExposure,      // LDR RGBA8 target → tonemap + sRGB in-shader
+                ambient_strength    = 0.4f,
+                lightmap_mode       = lmPage < 0 ? 0f : (GI.Lightmaps.Directional ? 2f : 1f) + (_shadowmaskView ? 4f : 0f),   // dielectric diffuse ambient (pbr.glsl:489) + IBL-off fallback; + 4: the shadowmask
             };
 
             sg_apply_uniforms(UB_pbr_pbr_vs_params,       SG_RANGE(ref Unsafe.AsRef(in vs)));
-            sg_apply_uniforms(UB_pbr_pbr_material_params, SG_RANGE(ref matParams));
-            sg_apply_uniforms(UB_pbr_pbr_light_params,    SG_RANGE(ref Unsafe.AsRef(in lights)));
-            sg_apply_uniforms(UB_pbr_pbr_ibl_params,      SG_RANGE(ref Unsafe.AsRef(in ibl)));
+            if (graphPipe.id != 0) ApplyGraphMaterial(UB_pbr_pbr_material_params, ref matParams, mat.Graph!, graphVariant);
+            else sg_apply_uniforms(UB_pbr_pbr_material_params, SG_RANGE(ref matParams));
+            if (_mainWalk) ApplyViewLights(UB_pbr_pbr_light_params);
+            else LowTierUniforms.ApplyPbrLights(UB_pbr_pbr_light_params, in lights, _shaderCache.CurrentLow);
+            { var iblDraw = ibl; ApplyIbl(UB_pbr_pbr_ibl_params, ref iblDraw); }
             sg_apply_uniforms(UB_pbr_pbr_camera_params,   SG_RANGE(ref Unsafe.AsRef(in cam)));
             sg_apply_uniforms(UB_pbr_pbr_rendering_flags, SG_RANGE(ref flags));
 
@@ -1393,7 +2377,7 @@ namespace GameEditor.Framework.Renderer.Server
             sg_view emissive  = mat.EmissiveMap.id          != 0 ? mat.EmissiveMap          : _texCache.PlaceholderBlack;
             // IBL env slots: real prefiltered cubes + BRDF LUT when an environment is
             // loaded, else placeholders (never sampled because use_ibl == 0).
-            sg_view ggxEnv    = iblActive ? _environment!.SpecularCubeView : _texCache.PlaceholderCube;
+            sg_view ggxEnv    = GgxEnv(iblActive);   // the sky's, or the object's reflection probe's (M8c)
             sg_view lambEnv   = iblActive ? _environment!.DiffuseCubeView  : _texCache.PlaceholderCube;
             sg_view lut       = iblActive ? _environment!.GgxLutView        : _texCache.PlaceholderWhite;
             sg_sampler matSmp  = mat.Sampler.id != 0 ? mat.Sampler : _texCache.DefaultSampler;
@@ -1417,7 +2401,7 @@ namespace GameEditor.Framework.Renderer.Server
                 if (sub.IndexCount == 0 || sub.VertexBuffer.id == 0 || sub.IndexBuffer.id == 0)
                     continue;
 
-                sg_apply_bindings(new sg_bindings
+                sg_apply_bindings(ClusterBind(new sg_bindings
                 {
                     vertex_buffers        = { [0] = sub.VertexBuffer, [1] = _instanceBuf.Buffer },
                     vertex_buffer_offsets = { [1] = instanceByteOffset },
@@ -1431,6 +2415,9 @@ namespace GameEditor.Framework.Renderer.Server
                         [VIEW_pbr_u_GGXEnvTexture]            = ggxEnv,
                         [VIEW_pbr_u_LambertianEnvTexture]     = lambEnv,
                         [VIEW_pbr_u_GGXLUTTexture]            = lut,
+                        [VIEW_pbr_u_LightmapTexture]    = lmLight,
+                        [VIEW_pbr_u_LightmapDirTexture] = lmDir,
+                        [VIEW_pbr_u_ShadowmaskTexture]  = lmMask,
                         [VIEW_pbr_shadow_atlas]              = _shadowAtlas.TextureView,
                         [VIEW_pbr_cube_shadow_array]         = _cubeShadows.TextureView,
                     },
@@ -1446,9 +2433,10 @@ namespace GameEditor.Framework.Renderer.Server
                         [SMP_pbr_shadow_atlas_smp]           = _shadowSampler,
                         [SMP_pbr_cube_shadow_array_smp]      = _cubeShadowSampler,
                     },
-                });
+                }));
 
-                sg_draw(0u, (uint)sub.IndexCount, (uint)groupSize);
+                if (!Diagnostics.FrameDebugger.Enabled || Diagnostics.FrameDebugger.Draw(System.IO.Path.GetFileName(mesh.SourcePath) + " / " + mat.Name, sub.IndexCount, groupSize, "PBR" + (blend ? ", blended" : "") + (mat.DoubleSided ? ", double-sided" : "")))
+                    sg_draw((uint)sub.IndexStart, (uint)sub.IndexCount, (uint)groupSize);
                 _stats.DrawCalls++;
             }
         }
@@ -1461,15 +2449,15 @@ namespace GameEditor.Framework.Renderer.Server
         // surfaces, which sample the copy along the refracted ray (pbr.glsl getTransmissionIBL).
         // Editor/offscreen only; standalone (swapchain) transmission is deferred.
 
-        private static void EnsureScreenCopy(int w, int h)
+        private static void EnsureScreenCopy(int w, int h, sg_pixel_format format)
         {
-            if (_screenCopyImg.id != 0 && _screenCopyW == w && _screenCopyH == h) return;
+            if (_screenCopyImg.id != 0 && _screenCopyW == w && _screenCopyH == h && _screenCopyFormat == format) return;
             DestroyScreenCopy();
-            _screenCopyW = w; _screenCopyH = h;
+            _screenCopyW = w; _screenCopyH = h; _screenCopyFormat = format;
             _screenCopyImg = sg_make_image(new sg_image_desc
             {
                 width = w, height = h,
-                pixel_format = sg_pixel_format.SG_PIXELFORMAT_RGBA8,
+                pixel_format = format,   // the scene's: RGBA8, or an HDR scene's float format (G8.3)
                 // Pinned to 1 (see OffscreenTarget): a render-target image otherwise inherits the
                 // swapchain sample count, mismatching the single-sampled screen-copy blit pipeline.
                 sample_count = 1,
@@ -1507,7 +2495,8 @@ namespace GameEditor.Framework.Renderer.Server
             if (!_initialized || _transmissionDraws.Count == 0 || !target.IsValid) return;
 
             int w = target.Width, h = target.Height;
-            EnsureScreenCopy(w, h);
+            _hdrPass = target.IsHdr;
+            EnsureScreenCopy(w, h, target.ColorFormat);
 
             // One model matrix (1 instance) per transmission draw → the dedicated instance buffer.
             _transmissionInstanceBuf.ResetStaging();
@@ -1534,12 +2523,12 @@ namespace GameEditor.Framework.Renderer.Server
                 label = "transmission-screen-copy-pass"
             };
             sg_begin_pass(copyPass);
-            _screenCopyPass.Render(target.TexView);
+            _screenCopyPass.Render(target.TexView, target.ColorFormat);
             sg_end_pass();
 
             // 2) Transmission pass: re-open the scene target preserving opaque colour + depth.
             Matrix4x4.Invert(viewProj, out var invVP);
-            var cameraPos = new Vector3(invVP.M41, invVP.M42, invVP.M43);
+            var cameraPos = EyeOf(in invVP);
             BuildPbrSharedUniforms(in viewProj, cameraPos, out var vs, out var lights, out var cam, out _);
 
             var txPass = new sg_pass
@@ -1585,8 +2574,9 @@ namespace GameEditor.Framework.Renderer.Server
             in pbr_pbr_camera_params_t cam)
         {
             // Editor renders to an offscreen RT; standalone (swapchain) transmission is deferred.
-            PipelineFlags pf = PipelineFlags.OffscreenRt;
+            PipelineFlags pf = PipelineFlags.OffscreenRt | (_hdrPass ? PipelineFlags.Hdr : 0);
             if (mat.DoubleSided) pf |= PipelineFlags.DoubleSided;
+            if (mesh.Compact) pf |= PipelineFlags.CompactVertices;   //
             sg_apply_pipeline(_shaderCache.GetPbrTransmissionPipeline(pf));
 
             bool iblActive = _environment is { IsLoaded: true };
@@ -1648,7 +2638,9 @@ namespace GameEditor.Framework.Renderer.Server
 
             var ibl = new PbrTx.pbr_transmission_pbr_ibl_params_t
             {
+                u_FogColor          = PostEffects.FogColorPacked,   // Phase H E7: the haze
                 u_EnvIntensity      = iblActive ? _environment!.Intensity : 1f,
+                u_AmbientParams     = _pbrAmbientParams,
                 u_EnvBlurNormalized = 0f,
                 u_MipCount          = iblActive ? _environment!.MipCount : 1,
                 u_EnvRotation       = iblActive ? _environment!.Rotation : Matrix4x4.Identity,
@@ -1664,17 +2656,22 @@ namespace GameEditor.Framework.Renderer.Server
 
             var flags = new PbrTx.pbr_transmission_pbr_rendering_flags_t
             {
-                use_ibl             = iblActive ? 1 : 0,
+                use_ibl             = UseIbl(iblActive),
                 use_punctual_lights = 1,
                 alphamode           = mat.AlphaMode,
-                linear_output       = 0,
+                linear_output       = _hdrPass ? 1 : 0,
+                tonemap_type        = FallbackType,
+                tonemap_exposure    = FallbackExposure,
                 ambient_strength    = 0.4f,
             };
 
             sg_apply_uniforms(PbrTx.UB_pbr_transmission_pbr_vs_params,       SG_RANGE(ref Unsafe.AsRef(in vs)));
             sg_apply_uniforms(PbrTx.UB_pbr_transmission_pbr_material_params, SG_RANGE(ref matParams));
-            sg_apply_uniforms(PbrTx.UB_pbr_transmission_pbr_light_params,    SG_RANGE(ref Unsafe.AsRef(in lights)));
-            sg_apply_uniforms(PbrTx.UB_pbr_transmission_pbr_ibl_params,      SG_RANGE(ref ibl));
+            // The CLUSTERED transmission shader has no light block: its lights are in the cluster texture, and glass samples
+            // no shadows (the block's other contents), so the compiler drops it.
+            if (!_shaderCache.CurrentClustered)
+                LowTierUniforms.ApplyPbrLights(PbrTx.UB_pbr_transmission_pbr_light_params, in lights, _shaderCache.CurrentLow);
+            ApplyIbl(PbrTx.UB_pbr_transmission_pbr_ibl_params, ref ibl);
             sg_apply_uniforms(PbrTx.UB_pbr_transmission_pbr_camera_params,   SG_RANGE(ref Unsafe.AsRef(in cam)));
             sg_apply_uniforms(PbrTx.UB_pbr_transmission_pbr_rendering_flags, SG_RANGE(ref flags));
 
@@ -1683,7 +2680,7 @@ namespace GameEditor.Framework.Renderer.Server
             sg_view normalMap = mat.NormalMap.id            != 0 ? mat.NormalMap            : _texCache.PlaceholderNormal;
             sg_view occlusion = mat.OcclusionMap.id         != 0 ? mat.OcclusionMap         : _texCache.PlaceholderWhite;
             sg_view emissive  = mat.EmissiveMap.id          != 0 ? mat.EmissiveMap          : _texCache.PlaceholderBlack;
-            sg_view ggxEnv    = iblActive ? _environment!.SpecularCubeView : _texCache.PlaceholderCube;
+            sg_view ggxEnv    = GgxEnv(iblActive);   // the sky's, or the object's reflection probe's (M8c)
             sg_view lambEnv   = iblActive ? _environment!.DiffuseCubeView  : _texCache.PlaceholderCube;
             sg_view lut       = iblActive ? _environment!.GgxLutView        : _texCache.PlaceholderWhite;
             sg_view transTex  = mat.TransmissionMap.id != 0 ? mat.TransmissionMap : _texCache.PlaceholderWhite;
@@ -1696,7 +2693,7 @@ namespace GameEditor.Framework.Renderer.Server
                 if (sub.IndexCount == 0 || sub.VertexBuffer.id == 0 || sub.IndexBuffer.id == 0)
                     continue;
 
-                sg_apply_bindings(new sg_bindings
+                sg_apply_bindings(ClusterBind(new sg_bindings
                 {
                     vertex_buffers        = { [0] = sub.VertexBuffer, [1] = _transmissionInstanceBuf.Buffer },
                     vertex_buffer_offsets = { [1] = instanceByteOffset },
@@ -1725,9 +2722,10 @@ namespace GameEditor.Framework.Renderer.Server
                         [PbrTx.SMP_pbr_transmission_u_TransmissionSampler_Raw]            = matSmp,
                         [PbrTx.SMP_pbr_transmission_u_TransmissionFramebufferSampler_Raw] = _screenSampler,
                     },
-                });
+                }));
 
-                sg_draw(0u, (uint)sub.IndexCount, 1u);
+                if (!Diagnostics.FrameDebugger.Enabled || Diagnostics.FrameDebugger.Draw(System.IO.Path.GetFileName(mesh.SourcePath) + " / " + mat.Name, sub.IndexCount, 1, "PBR, transmission"))
+                    sg_draw((uint)sub.IndexStart, (uint)sub.IndexCount, 1u);
                 _stats.DrawCalls++;
             }
         }
@@ -1794,19 +2792,22 @@ namespace GameEditor.Framework.Renderer.Server
         // casting; DrawSkinnedEntities re-runs it as a fallback (no-op once already advanced).
         private static void UpdateSkinnedAnimators(ECSWorld world)
         {
+            Animation.SkinnedCharacterRegistry.ForgetGoneCopies();
             if (!world.HasAnyComponent<Animation.SkinnedMeshRenderer>()) return;
             float dt = (float)Sokol.SApp.sapp_frame_duration();
             foreach (var row in world.Query<ActiveFlag, Animation.SkinnedMeshRenderer, Transform>()
-                                     .Enumerate<ActiveFlag, Animation.SkinnedMeshRenderer, Transform>())
+                                     .EnumerateWithEntities<ActiveFlag, Animation.SkinnedMeshRenderer, Transform>())
             {
                 if (!row.Item1.Value.Active) continue;
                 ref readonly var smr = ref row.Item2.Value;
-                if (!Animation.SkinnedCharacterRegistry.TryGet(smr.CharacterKey, out var entry)) continue;
+                // This copy of the character (E1): its own animator, not the model file's.
+                if (!Animation.SkinnedCharacterRegistry.TryGetFor(world, row.Entity, smr.CharacterKey, out var entry)) continue;
                 var anim = entry.Animator;
                 if (anim != null && anim.LastUpdatedFrame != _animationFrame)
                 {
                     anim.LastUpdatedFrame = _animationFrame;
-                    anim.UpdateAnimation(dt);
+                    // The character follows its first skinned mesh's playback settings (G6 A0); not playing: the pose holds.
+                    if (!entry.Driven && entry.Apply(smr)) anim.UpdateAnimation(dt);   // a controller's character: posed by AnimatorSystem
                 }
                 RefreshJointTextureIfNeeded(entry);
             }
@@ -1839,8 +2840,8 @@ namespace GameEditor.Framework.Renderer.Server
                 if (!row.Item1.Value.Active) continue;
                 ref readonly var smr = ref row.Item2.Value;
                 if (!smr.Visible) continue;
-                // Resolve the live mesh + shared animator from the registry (the component holds only keys).
-                if (!Animation.SkinnedCharacterRegistry.TryGet(smr.CharacterKey, out var entry)) continue;
+                // Resolve the live mesh + this copy's animator from the registry (the component holds only keys).
+                if (!Animation.SkinnedCharacterRegistry.TryGetFor(world, row.Entity, smr.CharacterKey, out var entry)) continue;
                 if (!entry.Meshes.TryGetValue(smr.PrimIndex, out var mesh) || mesh.IndexCount == 0) continue;
                 ref readonly var tf = ref row.Item3.Value;
 
@@ -1849,7 +2850,8 @@ namespace GameEditor.Framework.Renderer.Server
                 if (anim != null && anim.LastUpdatedFrame != _animationFrame)
                 {
                     anim.LastUpdatedFrame = _animationFrame;
-                    anim.UpdateAnimation(dt);
+                    // The character follows its first skinned mesh's playback settings (G6 A0); not playing: the pose holds.
+                    if (!entry.Driven && entry.Apply(smr)) anim.UpdateAnimation(dt);   // a controller's character: posed by AnimatorSystem
                 }
                 RefreshJointTextureIfNeeded(entry);
 
@@ -1876,10 +2878,24 @@ namespace GameEditor.Framework.Renderer.Server
             // else a single-fit directional map → skinning_csm1, else the base skinning variant.
             bool csm4 = _csmCascadeCount == 4;
             bool csm1 = !csm4 && _hasDirectionalShadow;
+            float skinCot = MathF.Sqrt(viewProj.M12 * viewProj.M12 + viewProj.M22 * viewProj.M22 + viewProj.M32 * viewProj.M32);
             for (int k = 0; k < staged; k++)
             {
                 int instByteOffset = baseOff + k * Unsafe.SizeOf<InstanceData>();
                 var d = _skinnedDraws[k];
+                // M8b: a character's light from the baked probes around its bounds' centre (the reference editor's)
+                _probeOn = GI.Lightmaps.HasProbes && GI.Lightmaps.SampleProbes(d.mesh.LocalBounds.Transform(d.model).Center, _probeSH);
+                if (_probeOn) ProbeCharacterDraws++;
+                _reflIndex = GI.ReflectionProbes.Count > 0 ? GI.ReflectionProbes.Choose(d.mesh.LocalBounds.Transform(d.model).Center) : -1;   // M8c
+                // a skinned mesh with index LODs draws the coarsest level whose error, on the screen, is under the pixels.
+                if (d.mesh.LodErrors.Length > 0)
+                {
+                    var wb = d.mesh.LocalBounds.Transform(d.model);
+                    float lr = d.mesh.LocalBounds.Extents.Length();
+                    int level = MeshLodPicker.Pick(d.mesh.LodErrors, lr > 0f ? wb.Extents.Length() / lr : 1f, Vector3.Distance(cameraPos, wb.Center), skinCot);
+                    d.mesh.UseLevel(level);
+                    if (level > 0) { _stats.IndexLodDraws++; _stats.IndexLodMax = Math.Max(_stats.IndexLodMax, level); }
+                }
                 // Morphed primitives route to the skinning+morphing variants (extra morph-texture bind +
                 // weights uniform); non-morphed skinned chars keep the cheaper non-morph pipeline.
                 bool morph = d.mesh.HasMorph;
@@ -1898,6 +2914,8 @@ namespace GameEditor.Framework.Renderer.Server
                     if (morph) DrawSkinnedMorphing(d.smr, d.entry, d.mesh, instByteOffset, basePipelineFlags, in viewProj, cameraPos);
                     else       DrawSkinned        (d.smr, d.entry, d.mesh, instByteOffset, basePipelineFlags, in viewProj, cameraPos);
                 }
+                _probeOn = false;
+                _reflIndex = -1;
             }
         }
 
@@ -1911,7 +2929,7 @@ namespace GameEditor.Framework.Renderer.Server
                                         Resources.SkinnedMesh mesh, int instanceByteOffset,
                                         PipelineFlags basePipelineFlags, in Matrix4x4 viewProj, Vector3 cameraPos)
         {
-            var mat = (_matReg.GetByKey(smr.MaterialKey) as Materials.PbrMaterial) ?? _skinnedFallbackMat;
+            var mat = (_matReg.GetByKey(smr.MaterialKey) as Materials.PbrMaterial) ?? _defaultMat;
 
             bool blend = mat.AlphaMode == 2;
             PipelineFlags pf = basePipelineFlags;
@@ -1924,6 +2942,7 @@ namespace GameEditor.Framework.Renderer.Server
             // the per-character joint texture (use_uniform_skinning=0), uploaded earlier this frame by
             // RefreshJointTextureIfNeeded. Fall back to the uniform path if the texture isn't ready.
             bool useTex = entry.UsesTextureSkinning && entry.JointTextureView.id != 0;
+            if (_shaderCache.CurrentLow && !useTex) return;   // LOW_TIER: no bone array — the joint texture comes next frame
             var vs = new PbrSkin.Shaders.pbr_skinning_pbr_vs_params_t
             {
                 view_proj            = viewProj,
@@ -1932,7 +2951,7 @@ namespace GameEditor.Framework.Renderer.Server
             };
             if (!useTex)
             {
-                var bones = entry.Animator?.GetFinalBoneMatrices();
+                var bones = entry.Bones;
                 if (bones != null)
                 {
                     int bc = Math.Min(Math.Min(entry.BoneCount, bones.Length), Animation.AnimationConstants.MAX_BONES);
@@ -1973,12 +2992,14 @@ namespace GameEditor.Framework.Renderer.Server
             }
             lights.ambient_num = new Vector4(0f, 0f, 0f, n);
 
-            var cam = new PbrSkin.Shaders.pbr_skinning_pbr_camera_params_t { u_Camera = cameraPos };
+            var cam = new PbrSkin.Shaders.pbr_skinning_pbr_camera_params_t { u_Camera = cameraPos, u_FogDensity = PostEffects.FogDensity };
 
             bool iblActive = _environment is { IsLoaded: true };
             var ibl = new PbrSkin.Shaders.pbr_skinning_pbr_ibl_params_t
             {
+                u_FogColor          = PostEffects.FogColorPacked,   // Phase H E7: the haze
                 u_EnvIntensity      = iblActive ? _environment!.Intensity : 1f,
+                u_AmbientParams     = _pbrAmbientParams,
                 u_EnvBlurNormalized = 0f,
                 u_MipCount          = iblActive ? _environment!.MipCount : 1,
                 u_EnvRotation       = iblActive ? _environment!.Rotation : Matrix4x4.Identity,
@@ -2034,17 +3055,19 @@ namespace GameEditor.Framework.Renderer.Server
 
             var flags = new PbrSkin.Shaders.pbr_skinning_pbr_rendering_flags_t
             {
-                use_ibl             = iblActive ? 1 : 0,
+                use_ibl             = UseIbl(iblActive),
                 use_punctual_lights = 1,
                 alphamode           = mat.AlphaMode,
-                linear_output       = 0,
+                linear_output       = _hdrPass ? 1 : 0,
+                tonemap_type        = FallbackType,
+                tonemap_exposure    = FallbackExposure,
                 ambient_strength    = 0.4f,
             };
 
-            sg_apply_uniforms(PbrSkin.Shaders.UB_pbr_skinning_pbr_vs_params,       SG_RANGE(ref vs));
+            LowTierUniforms.ApplySkinnedVs(PbrSkin.Shaders.UB_pbr_skinning_pbr_vs_params, in vs, _shaderCache.CurrentLow);
             sg_apply_uniforms(PbrSkin.Shaders.UB_pbr_skinning_pbr_material_params, SG_RANGE(ref matParams));
-            sg_apply_uniforms(PbrSkin.Shaders.UB_pbr_skinning_pbr_light_params,    SG_RANGE(ref lights));
-            sg_apply_uniforms(PbrSkin.Shaders.UB_pbr_skinning_pbr_ibl_params,      SG_RANGE(ref ibl));
+            LowTierUniforms.ApplyPbrLights(PbrSkin.Shaders.UB_pbr_skinning_pbr_light_params, in lights, _shaderCache.CurrentLow);
+            ApplyIbl(PbrSkin.Shaders.UB_pbr_skinning_pbr_ibl_params, ref ibl);
             sg_apply_uniforms(PbrSkin.Shaders.UB_pbr_skinning_pbr_camera_params,   SG_RANGE(ref cam));
             sg_apply_uniforms(PbrSkin.Shaders.UB_pbr_skinning_pbr_rendering_flags, SG_RANGE(ref flags));
 
@@ -2053,14 +3076,14 @@ namespace GameEditor.Framework.Renderer.Server
             sg_view normalMap = mat.NormalMap.id            != 0 ? mat.NormalMap            : _texCache.PlaceholderNormal;
             sg_view occlusion = mat.OcclusionMap.id         != 0 ? mat.OcclusionMap         : _texCache.PlaceholderWhite;
             sg_view emissive  = mat.EmissiveMap.id          != 0 ? mat.EmissiveMap          : _texCache.PlaceholderBlack;
-            sg_view ggxEnv    = iblActive ? _environment!.SpecularCubeView : _texCache.PlaceholderCube;
+            sg_view ggxEnv    = GgxEnv(iblActive);   // the sky's, or the object's reflection probe's (M8c)
             sg_view lambEnv   = iblActive ? _environment!.DiffuseCubeView  : _texCache.PlaceholderCube;
             sg_view lut       = iblActive ? _environment!.GgxLutView        : _texCache.PlaceholderWhite;
             sg_sampler matSmp  = mat.Sampler.id != 0 ? mat.Sampler : _texCache.DefaultSampler;
             sg_sampler cubeSmp = iblActive ? _environment!.CubeSampler : _texCache.DefaultSampler;
             sg_sampler lutSmp  = iblActive ? _environment!.LutSampler  : _texCache.DefaultSampler;
 
-            sg_apply_bindings(new sg_bindings
+            sg_apply_bindings(ClusterBind(new sg_bindings
             {
                 vertex_buffers        = { [0] = mesh.VertexBuffer, [1] = _skinnedInstanceBuf.Buffer },
                 vertex_buffer_offsets = { [1] = instanceByteOffset },
@@ -2093,9 +3116,10 @@ namespace GameEditor.Framework.Renderer.Server
                     [PbrSkin.Shaders.SMP_pbr_skinning_cube_shadow_array_smp]      = _cubeShadowSampler,
                     [PbrSkin.Shaders.SMP_pbr_skinning_u_jointsSampler_Smp]        = _jointSampler,
                 },
-            });
+            }));
 
-            sg_draw(0u, (uint)mesh.IndexCount, 1u);
+            if (!Diagnostics.FrameDebugger.Enabled || Diagnostics.FrameDebugger.Draw("skinned / " + mat.Name, mesh.IndexCount, 1, "PBR, skinned"))
+                sg_draw((uint)mesh.DrawStart, (uint)mesh.DrawCount, 1u);
             _stats.DrawCalls++;
         }
 
@@ -2109,7 +3133,7 @@ namespace GameEditor.Framework.Renderer.Server
                                             Resources.SkinnedMesh mesh, int instanceByteOffset,
                                             PipelineFlags basePipelineFlags, in Matrix4x4 viewProj, Vector3 cameraPos)
         {
-            var mat = (_matReg.GetByKey(smr.MaterialKey) as Materials.PbrMaterial) ?? _skinnedFallbackMat;
+            var mat = (_matReg.GetByKey(smr.MaterialKey) as Materials.PbrMaterial) ?? _defaultMat;
 
             bool blend = mat.AlphaMode == 2;
             PipelineFlags pf = basePipelineFlags;
@@ -2119,6 +3143,7 @@ namespace GameEditor.Framework.Renderer.Server
 
             // >128-bone skeletons take the joint-texture path (see DrawSkinned for the rationale).
             bool useTex = entry.UsesTextureSkinning && entry.JointTextureView.id != 0;
+            if (_shaderCache.CurrentLow && !useTex) return;   // LOW_TIER: no bone array — the joint texture comes next frame
             var vs = new PbrSkinCsm4.Shaders.pbr_skinning_csm4_pbr_vs_params_t
             {
                 view_proj            = viewProj,
@@ -2126,12 +3151,13 @@ namespace GameEditor.Framework.Renderer.Server
                 use_uniform_skinning = useTex ? 0 : 1,
             };
             vs.csm_vp[0] = _csmCascadeVP[0];
+            vs.csm_normal_offsets = CsmNormalOffsets();
             vs.csm_vp[1] = _csmCascadeVP[1];
             vs.csm_vp[2] = _csmCascadeVP[2];
             vs.csm_vp[3] = _csmCascadeVP[3];
             if (!useTex)
             {
-                var bones = entry.Animator?.GetFinalBoneMatrices();
+                var bones = entry.Bones;
                 if (bones != null)
                 {
                     int bc = Math.Min(Math.Min(entry.BoneCount, bones.Length), Animation.AnimationConstants.MAX_BONES);
@@ -2171,12 +3197,14 @@ namespace GameEditor.Framework.Renderer.Server
             }
             lights.ambient_num = new Vector4(0f, 0f, 0f, n);
 
-            var cam = new PbrSkinCsm4.Shaders.pbr_skinning_csm4_pbr_camera_params_t { u_Camera = cameraPos };
+            var cam = new PbrSkinCsm4.Shaders.pbr_skinning_csm4_pbr_camera_params_t { u_Camera = cameraPos, u_FogDensity = PostEffects.FogDensity };
 
             bool iblActive = _environment is { IsLoaded: true };
             var ibl = new PbrSkinCsm4.Shaders.pbr_skinning_csm4_pbr_ibl_params_t
             {
+                u_FogColor          = PostEffects.FogColorPacked,   // Phase H E7: the haze
                 u_EnvIntensity      = iblActive ? _environment!.Intensity : 1f,
+                u_AmbientParams     = _pbrAmbientParams,
                 u_EnvBlurNormalized = 0f,
                 u_MipCount          = iblActive ? _environment!.MipCount : 1,
                 u_EnvRotation       = iblActive ? _environment!.Rotation : Matrix4x4.Identity,
@@ -2232,10 +3260,12 @@ namespace GameEditor.Framework.Renderer.Server
 
             var flags = new PbrSkinCsm4.Shaders.pbr_skinning_csm4_pbr_rendering_flags_t
             {
-                use_ibl             = iblActive ? 1 : 0,
+                use_ibl             = UseIbl(iblActive),
                 use_punctual_lights = 1,
                 alphamode           = mat.AlphaMode,
-                linear_output       = 0,
+                linear_output       = _hdrPass ? 1 : 0,
+                tonemap_type        = FallbackType,
+                tonemap_exposure    = FallbackExposure,
                 ambient_strength    = 0.4f,
             };
 
@@ -2243,15 +3273,16 @@ namespace GameEditor.Framework.Renderer.Server
             var csm = new PbrSkinCsm4.Shaders.pbr_skinning_csm4_pbr_csm_params_t
             {
                 csm_split_depths = _csmSplitDepths,
-                csm_bias         = CsmBiasForBackend(),
+                csm_cascade_bias = CsmCascadeBias(),
+                csm_fade_start   = CsmFadeStart(),
                 csm_blend_band   = 0f,
                 csm_pcf_taps     = pcf,
             };
 
-            sg_apply_uniforms(PbrSkinCsm4.Shaders.UB_pbr_skinning_csm4_pbr_vs_params,       SG_RANGE(ref vs));
+            LowTierUniforms.ApplySkinnedVs(PbrSkinCsm4.Shaders.UB_pbr_skinning_csm4_pbr_vs_params, in vs, _shaderCache.CurrentLow);
             sg_apply_uniforms(PbrSkinCsm4.Shaders.UB_pbr_skinning_csm4_pbr_material_params, SG_RANGE(ref matParams));
-            sg_apply_uniforms(PbrSkinCsm4.Shaders.UB_pbr_skinning_csm4_pbr_light_params,    SG_RANGE(ref lights));
-            sg_apply_uniforms(PbrSkinCsm4.Shaders.UB_pbr_skinning_csm4_pbr_ibl_params,      SG_RANGE(ref ibl));
+            LowTierUniforms.ApplyPbrLights(PbrSkinCsm4.Shaders.UB_pbr_skinning_csm4_pbr_light_params, in lights, _shaderCache.CurrentLow);
+            ApplyIbl(PbrSkinCsm4.Shaders.UB_pbr_skinning_csm4_pbr_ibl_params, ref ibl);
             sg_apply_uniforms(PbrSkinCsm4.Shaders.UB_pbr_skinning_csm4_pbr_camera_params,   SG_RANGE(ref cam));
             sg_apply_uniforms(PbrSkinCsm4.Shaders.UB_pbr_skinning_csm4_pbr_rendering_flags, SG_RANGE(ref flags));
             sg_apply_uniforms(PbrSkinCsm4.Shaders.UB_pbr_skinning_csm4_pbr_csm_params,      SG_RANGE(ref csm));
@@ -2261,14 +3292,14 @@ namespace GameEditor.Framework.Renderer.Server
             sg_view normalMap = mat.NormalMap.id            != 0 ? mat.NormalMap            : _texCache.PlaceholderNormal;
             sg_view occlusion = mat.OcclusionMap.id         != 0 ? mat.OcclusionMap         : _texCache.PlaceholderWhite;
             sg_view emissive  = mat.EmissiveMap.id          != 0 ? mat.EmissiveMap          : _texCache.PlaceholderBlack;
-            sg_view ggxEnv    = iblActive ? _environment!.SpecularCubeView : _texCache.PlaceholderCube;
+            sg_view ggxEnv    = GgxEnv(iblActive);   // the sky's, or the object's reflection probe's (M8c)
             sg_view lambEnv   = iblActive ? _environment!.DiffuseCubeView  : _texCache.PlaceholderCube;
             sg_view lut       = iblActive ? _environment!.GgxLutView        : _texCache.PlaceholderWhite;
             sg_sampler matSmp  = mat.Sampler.id != 0 ? mat.Sampler : _texCache.DefaultSampler;
             sg_sampler cubeSmp = iblActive ? _environment!.CubeSampler : _texCache.DefaultSampler;
             sg_sampler lutSmp  = iblActive ? _environment!.LutSampler  : _texCache.DefaultSampler;
 
-            sg_apply_bindings(new sg_bindings
+            sg_apply_bindings(ClusterBind(new sg_bindings
             {
                 vertex_buffers        = { [0] = mesh.VertexBuffer, [1] = _skinnedInstanceBuf.Buffer },
                 vertex_buffer_offsets = { [1] = instanceByteOffset },
@@ -2299,9 +3330,10 @@ namespace GameEditor.Framework.Renderer.Server
                     [PbrSkinCsm4.Shaders.SMP_pbr_skinning_csm4_cube_shadow_array_smp]      = _cubeShadowSampler,
                     [PbrSkinCsm4.Shaders.SMP_pbr_skinning_csm4_u_jointsSampler_Smp]        = _jointSampler,
                 },
-            });
+            }));
 
-            sg_draw(0u, (uint)mesh.IndexCount, 1u);
+            if (!Diagnostics.FrameDebugger.Enabled || Diagnostics.FrameDebugger.Draw("skinned / " + mat.Name, mesh.IndexCount, 1, "PBR, skinned"))
+                sg_draw((uint)mesh.DrawStart, (uint)mesh.DrawCount, 1u);
             _stats.DrawCalls++;
         }
 
@@ -2314,7 +3346,7 @@ namespace GameEditor.Framework.Renderer.Server
                                             Resources.SkinnedMesh mesh, int instanceByteOffset,
                                             PipelineFlags basePipelineFlags, in Matrix4x4 viewProj, Vector3 cameraPos)
         {
-            var mat = (_matReg.GetByKey(smr.MaterialKey) as Materials.PbrMaterial) ?? _skinnedFallbackMat;
+            var mat = (_matReg.GetByKey(smr.MaterialKey) as Materials.PbrMaterial) ?? _defaultMat;
 
             bool blend = mat.AlphaMode == 2;
             PipelineFlags pf = basePipelineFlags;
@@ -2324,6 +3356,7 @@ namespace GameEditor.Framework.Renderer.Server
 
             // >128-bone skeletons take the joint-texture path (see DrawSkinned for the rationale).
             bool useTex = entry.UsesTextureSkinning && entry.JointTextureView.id != 0;
+            if (_shaderCache.CurrentLow && !useTex) return;   // LOW_TIER: no bone array — the joint texture comes next frame
             var vs = new PbrSkinCsm1.Shaders.pbr_skinning_csm1_pbr_vs_params_t
             {
                 view_proj            = viewProj,
@@ -2331,9 +3364,10 @@ namespace GameEditor.Framework.Renderer.Server
                 use_uniform_skinning = useTex ? 0 : 1,
             };
             vs.csm_vp[0] = _directionalShadowViewProj;   // cascade 0 = the slice-0 directional map
+            vs.csm_normal_offsets = CsmNormalOffsets();
             if (!useTex)
             {
-                var bones = entry.Animator?.GetFinalBoneMatrices();
+                var bones = entry.Bones;
                 if (bones != null)
                 {
                     int bc = Math.Min(Math.Min(entry.BoneCount, bones.Length), Animation.AnimationConstants.MAX_BONES);
@@ -2373,12 +3407,14 @@ namespace GameEditor.Framework.Renderer.Server
             }
             lights.ambient_num = new Vector4(0f, 0f, 0f, n);
 
-            var cam = new PbrSkinCsm1.Shaders.pbr_skinning_csm1_pbr_camera_params_t { u_Camera = cameraPos };
+            var cam = new PbrSkinCsm1.Shaders.pbr_skinning_csm1_pbr_camera_params_t { u_Camera = cameraPos, u_FogDensity = PostEffects.FogDensity };
 
             bool iblActive = _environment is { IsLoaded: true };
             var ibl = new PbrSkinCsm1.Shaders.pbr_skinning_csm1_pbr_ibl_params_t
             {
+                u_FogColor          = PostEffects.FogColorPacked,   // Phase H E7: the haze
                 u_EnvIntensity      = iblActive ? _environment!.Intensity : 1f,
+                u_AmbientParams     = _pbrAmbientParams,
                 u_EnvBlurNormalized = 0f,
                 u_MipCount          = iblActive ? _environment!.MipCount : 1,
                 u_EnvRotation       = iblActive ? _environment!.Rotation : Matrix4x4.Identity,
@@ -2434,10 +3470,12 @@ namespace GameEditor.Framework.Renderer.Server
 
             var flags = new PbrSkinCsm1.Shaders.pbr_skinning_csm1_pbr_rendering_flags_t
             {
-                use_ibl             = iblActive ? 1 : 0,
+                use_ibl             = UseIbl(iblActive),
                 use_punctual_lights = 1,
                 alphamode           = mat.AlphaMode,
-                linear_output       = 0,
+                linear_output       = _hdrPass ? 1 : 0,
+                tonemap_type        = FallbackType,
+                tonemap_exposure    = FallbackExposure,
                 ambient_strength    = 0.4f,
             };
 
@@ -2445,15 +3483,16 @@ namespace GameEditor.Framework.Renderer.Server
             var csm = new PbrSkinCsm1.Shaders.pbr_skinning_csm1_pbr_csm_params_t
             {
                 csm_split_depths = new Vector4(1e9f, 1e9f, 1e9f, 1e9f), // CSM1 → always cascade 0
-                csm_bias         = CsmBiasForBackend(),
+                csm_cascade_bias = CsmCascadeBias(),
+                csm_fade_start   = CsmFadeStart(),
                 csm_blend_band   = 0f,
                 csm_pcf_taps     = pcf,
             };
 
-            sg_apply_uniforms(PbrSkinCsm1.Shaders.UB_pbr_skinning_csm1_pbr_vs_params,       SG_RANGE(ref vs));
+            LowTierUniforms.ApplySkinnedVs(PbrSkinCsm1.Shaders.UB_pbr_skinning_csm1_pbr_vs_params, in vs, _shaderCache.CurrentLow);
             sg_apply_uniforms(PbrSkinCsm1.Shaders.UB_pbr_skinning_csm1_pbr_material_params, SG_RANGE(ref matParams));
-            sg_apply_uniforms(PbrSkinCsm1.Shaders.UB_pbr_skinning_csm1_pbr_light_params,    SG_RANGE(ref lights));
-            sg_apply_uniforms(PbrSkinCsm1.Shaders.UB_pbr_skinning_csm1_pbr_ibl_params,      SG_RANGE(ref ibl));
+            LowTierUniforms.ApplyPbrLights(PbrSkinCsm1.Shaders.UB_pbr_skinning_csm1_pbr_light_params, in lights, _shaderCache.CurrentLow);
+            ApplyIbl(PbrSkinCsm1.Shaders.UB_pbr_skinning_csm1_pbr_ibl_params, ref ibl);
             sg_apply_uniforms(PbrSkinCsm1.Shaders.UB_pbr_skinning_csm1_pbr_camera_params,   SG_RANGE(ref cam));
             sg_apply_uniforms(PbrSkinCsm1.Shaders.UB_pbr_skinning_csm1_pbr_rendering_flags, SG_RANGE(ref flags));
             sg_apply_uniforms(PbrSkinCsm1.Shaders.UB_pbr_skinning_csm1_pbr_csm_params,      SG_RANGE(ref csm));
@@ -2463,14 +3502,14 @@ namespace GameEditor.Framework.Renderer.Server
             sg_view normalMap = mat.NormalMap.id            != 0 ? mat.NormalMap            : _texCache.PlaceholderNormal;
             sg_view occlusion = mat.OcclusionMap.id         != 0 ? mat.OcclusionMap         : _texCache.PlaceholderWhite;
             sg_view emissive  = mat.EmissiveMap.id          != 0 ? mat.EmissiveMap          : _texCache.PlaceholderBlack;
-            sg_view ggxEnv    = iblActive ? _environment!.SpecularCubeView : _texCache.PlaceholderCube;
+            sg_view ggxEnv    = GgxEnv(iblActive);   // the sky's, or the object's reflection probe's (M8c)
             sg_view lambEnv   = iblActive ? _environment!.DiffuseCubeView  : _texCache.PlaceholderCube;
             sg_view lut       = iblActive ? _environment!.GgxLutView        : _texCache.PlaceholderWhite;
             sg_sampler matSmp  = mat.Sampler.id != 0 ? mat.Sampler : _texCache.DefaultSampler;
             sg_sampler cubeSmp = iblActive ? _environment!.CubeSampler : _texCache.DefaultSampler;
             sg_sampler lutSmp  = iblActive ? _environment!.LutSampler  : _texCache.DefaultSampler;
 
-            sg_apply_bindings(new sg_bindings
+            sg_apply_bindings(ClusterBind(new sg_bindings
             {
                 vertex_buffers        = { [0] = mesh.VertexBuffer, [1] = _skinnedInstanceBuf.Buffer },
                 vertex_buffer_offsets = { [1] = instanceByteOffset },
@@ -2501,9 +3540,10 @@ namespace GameEditor.Framework.Renderer.Server
                     [PbrSkinCsm1.Shaders.SMP_pbr_skinning_csm1_cube_shadow_array_smp]      = _cubeShadowSampler,
                     [PbrSkinCsm1.Shaders.SMP_pbr_skinning_csm1_u_jointsSampler_Smp]        = _jointSampler,
                 },
-            });
+            }));
 
-            sg_draw(0u, (uint)mesh.IndexCount, 1u);
+            if (!Diagnostics.FrameDebugger.Enabled || Diagnostics.FrameDebugger.Draw("skinned / " + mat.Name, mesh.IndexCount, 1, "PBR, skinned"))
+                sg_draw((uint)mesh.DrawStart, (uint)mesh.DrawCount, 1u);
             _stats.DrawCalls++;
         }
 
@@ -2534,7 +3574,7 @@ namespace GameEditor.Framework.Renderer.Server
                                                 Resources.SkinnedMesh mesh, int instanceByteOffset,
                                                 PipelineFlags basePipelineFlags, in Matrix4x4 viewProj, Vector3 cameraPos)
         {
-            var mat = (_matReg.GetByKey(smr.MaterialKey) as Materials.PbrMaterial) ?? _skinnedFallbackMat;
+            var mat = (_matReg.GetByKey(smr.MaterialKey) as Materials.PbrMaterial) ?? _defaultMat;
 
             bool blend = mat.AlphaMode == 2;
             PipelineFlags pf = basePipelineFlags;
@@ -2543,6 +3583,7 @@ namespace GameEditor.Framework.Renderer.Server
             sg_apply_pipeline(_shaderCache.GetPbrSkinMorphPipeline(pf));
 
             bool useTex = entry.UsesTextureSkinning && entry.JointTextureView.id != 0;
+            if (_shaderCache.CurrentLow && !useTex) return;   // LOW_TIER: no bone array — the joint texture comes next frame
             var vs = new PbrSkinMorph.Shaders.pbr_skinning_morphing_pbr_vs_params_t
             {
                 view_proj            = viewProj,
@@ -2554,7 +3595,7 @@ namespace GameEditor.Framework.Renderer.Server
             vs.u_morphWeights[1] = mw1;
             if (!useTex)
             {
-                var bones = entry.Animator?.GetFinalBoneMatrices();
+                var bones = entry.Bones;
                 if (bones != null)
                 {
                     int bc = Math.Min(Math.Min(entry.BoneCount, bones.Length), Animation.AnimationConstants.MAX_BONES);
@@ -2593,12 +3634,14 @@ namespace GameEditor.Framework.Renderer.Server
             }
             lights.ambient_num = new Vector4(0f, 0f, 0f, n);
 
-            var cam = new PbrSkinMorph.Shaders.pbr_skinning_morphing_pbr_camera_params_t { u_Camera = cameraPos };
+            var cam = new PbrSkinMorph.Shaders.pbr_skinning_morphing_pbr_camera_params_t { u_Camera = cameraPos, u_FogDensity = PostEffects.FogDensity };
 
             bool iblActive = _environment is { IsLoaded: true };
             var ibl = new PbrSkinMorph.Shaders.pbr_skinning_morphing_pbr_ibl_params_t
             {
+                u_FogColor          = PostEffects.FogColorPacked,   // Phase H E7: the haze
                 u_EnvIntensity      = iblActive ? _environment!.Intensity : 1f,
+                u_AmbientParams     = _pbrAmbientParams,
                 u_EnvBlurNormalized = 0f,
                 u_MipCount          = iblActive ? _environment!.MipCount : 1,
                 u_EnvRotation       = iblActive ? _environment!.Rotation : Matrix4x4.Identity,
@@ -2654,17 +3697,19 @@ namespace GameEditor.Framework.Renderer.Server
 
             var flags = new PbrSkinMorph.Shaders.pbr_skinning_morphing_pbr_rendering_flags_t
             {
-                use_ibl             = iblActive ? 1 : 0,
+                use_ibl             = UseIbl(iblActive),
                 use_punctual_lights = 1,
                 alphamode           = mat.AlphaMode,
-                linear_output       = 0,
+                linear_output       = _hdrPass ? 1 : 0,
+                tonemap_type        = FallbackType,
+                tonemap_exposure    = FallbackExposure,
                 ambient_strength    = 0.4f,
             };
 
-            sg_apply_uniforms(PbrSkinMorph.Shaders.UB_pbr_skinning_morphing_pbr_vs_params,       SG_RANGE(ref vs));
+            LowTierUniforms.ApplySkinnedVs(PbrSkinMorph.Shaders.UB_pbr_skinning_morphing_pbr_vs_params, in vs, _shaderCache.CurrentLow);
             sg_apply_uniforms(PbrSkinMorph.Shaders.UB_pbr_skinning_morphing_pbr_material_params, SG_RANGE(ref matParams));
-            sg_apply_uniforms(PbrSkinMorph.Shaders.UB_pbr_skinning_morphing_pbr_light_params,    SG_RANGE(ref lights));
-            sg_apply_uniforms(PbrSkinMorph.Shaders.UB_pbr_skinning_morphing_pbr_ibl_params,      SG_RANGE(ref ibl));
+            LowTierUniforms.ApplyPbrLights(PbrSkinMorph.Shaders.UB_pbr_skinning_morphing_pbr_light_params, in lights, _shaderCache.CurrentLow);
+            ApplyIbl(PbrSkinMorph.Shaders.UB_pbr_skinning_morphing_pbr_ibl_params, ref ibl);
             sg_apply_uniforms(PbrSkinMorph.Shaders.UB_pbr_skinning_morphing_pbr_camera_params,   SG_RANGE(ref cam));
             sg_apply_uniforms(PbrSkinMorph.Shaders.UB_pbr_skinning_morphing_pbr_rendering_flags, SG_RANGE(ref flags));
 
@@ -2673,14 +3718,14 @@ namespace GameEditor.Framework.Renderer.Server
             sg_view normalMap = mat.NormalMap.id            != 0 ? mat.NormalMap            : _texCache.PlaceholderNormal;
             sg_view occlusion = mat.OcclusionMap.id         != 0 ? mat.OcclusionMap         : _texCache.PlaceholderWhite;
             sg_view emissive  = mat.EmissiveMap.id          != 0 ? mat.EmissiveMap          : _texCache.PlaceholderBlack;
-            sg_view ggxEnv    = iblActive ? _environment!.SpecularCubeView : _texCache.PlaceholderCube;
+            sg_view ggxEnv    = GgxEnv(iblActive);   // the sky's, or the object's reflection probe's (M8c)
             sg_view lambEnv   = iblActive ? _environment!.DiffuseCubeView  : _texCache.PlaceholderCube;
             sg_view lut       = iblActive ? _environment!.GgxLutView        : _texCache.PlaceholderWhite;
             sg_sampler matSmp  = mat.Sampler.id != 0 ? mat.Sampler : _texCache.DefaultSampler;
             sg_sampler cubeSmp = iblActive ? _environment!.CubeSampler : _texCache.DefaultSampler;
             sg_sampler lutSmp  = iblActive ? _environment!.LutSampler  : _texCache.DefaultSampler;
 
-            sg_apply_bindings(new sg_bindings
+            sg_apply_bindings(ClusterBind(new sg_bindings
             {
                 vertex_buffers        = { [0] = mesh.VertexBuffer, [1] = _skinnedInstanceBuf.Buffer },
                 vertex_buffer_offsets = { [1] = instanceByteOffset },
@@ -2713,9 +3758,10 @@ namespace GameEditor.Framework.Renderer.Server
                     [PbrSkinMorph.Shaders.SMP_pbr_skinning_morphing_u_jointsSampler_Smp]        = _jointSampler,
                     [PbrSkinMorph.Shaders.SMP_pbr_skinning_morphing_u_MorphTargetsSampler_Smp]  = _jointSampler,
                 },
-            });
+            }));
 
-            sg_draw(0u, (uint)mesh.IndexCount, 1u);
+            if (!Diagnostics.FrameDebugger.Enabled || Diagnostics.FrameDebugger.Draw("skinned / " + mat.Name, mesh.IndexCount, 1, "PBR, skinned"))
+                sg_draw((uint)mesh.DrawStart, (uint)mesh.DrawCount, 1u);
             _stats.DrawCalls++;
         }
 
@@ -2724,7 +3770,7 @@ namespace GameEditor.Framework.Renderer.Server
                                                     Resources.SkinnedMesh mesh, int instanceByteOffset,
                                                     PipelineFlags basePipelineFlags, in Matrix4x4 viewProj, Vector3 cameraPos)
         {
-            var mat = (_matReg.GetByKey(smr.MaterialKey) as Materials.PbrMaterial) ?? _skinnedFallbackMat;
+            var mat = (_matReg.GetByKey(smr.MaterialKey) as Materials.PbrMaterial) ?? _defaultMat;
 
             bool blend = mat.AlphaMode == 2;
             PipelineFlags pf = basePipelineFlags;
@@ -2733,6 +3779,7 @@ namespace GameEditor.Framework.Renderer.Server
             sg_apply_pipeline(_shaderCache.GetPbrSkinMorphCsm1Pipeline(pf));
 
             bool useTex = entry.UsesTextureSkinning && entry.JointTextureView.id != 0;
+            if (_shaderCache.CurrentLow && !useTex) return;   // LOW_TIER: no bone array — the joint texture comes next frame
             var vs = new PbrSkinMorphCsm1.Shaders.pbr_skinning_morphing_csm1_pbr_vs_params_t
             {
                 view_proj            = viewProj,
@@ -2740,12 +3787,13 @@ namespace GameEditor.Framework.Renderer.Server
                 use_uniform_skinning = useTex ? 0 : 1,
             };
             vs.csm_vp[0] = _directionalShadowViewProj;
+            vs.csm_normal_offsets = CsmNormalOffsets();
             ResolveMorphWeights(entry, mesh, out var mw0, out var mw1);
             vs.u_morphWeights[0] = mw0;
             vs.u_morphWeights[1] = mw1;
             if (!useTex)
             {
-                var bones = entry.Animator?.GetFinalBoneMatrices();
+                var bones = entry.Bones;
                 if (bones != null)
                 {
                     int bc = Math.Min(Math.Min(entry.BoneCount, bones.Length), Animation.AnimationConstants.MAX_BONES);
@@ -2784,12 +3832,14 @@ namespace GameEditor.Framework.Renderer.Server
             }
             lights.ambient_num = new Vector4(0f, 0f, 0f, n);
 
-            var cam = new PbrSkinMorphCsm1.Shaders.pbr_skinning_morphing_csm1_pbr_camera_params_t { u_Camera = cameraPos };
+            var cam = new PbrSkinMorphCsm1.Shaders.pbr_skinning_morphing_csm1_pbr_camera_params_t { u_Camera = cameraPos, u_FogDensity = PostEffects.FogDensity };
 
             bool iblActive = _environment is { IsLoaded: true };
             var ibl = new PbrSkinMorphCsm1.Shaders.pbr_skinning_morphing_csm1_pbr_ibl_params_t
             {
+                u_FogColor          = PostEffects.FogColorPacked,   // Phase H E7: the haze
                 u_EnvIntensity      = iblActive ? _environment!.Intensity : 1f,
+                u_AmbientParams     = _pbrAmbientParams,
                 u_EnvBlurNormalized = 0f,
                 u_MipCount          = iblActive ? _environment!.MipCount : 1,
                 u_EnvRotation       = iblActive ? _environment!.Rotation : Matrix4x4.Identity,
@@ -2845,10 +3895,12 @@ namespace GameEditor.Framework.Renderer.Server
 
             var flags = new PbrSkinMorphCsm1.Shaders.pbr_skinning_morphing_csm1_pbr_rendering_flags_t
             {
-                use_ibl             = iblActive ? 1 : 0,
+                use_ibl             = UseIbl(iblActive),
                 use_punctual_lights = 1,
                 alphamode           = mat.AlphaMode,
-                linear_output       = 0,
+                linear_output       = _hdrPass ? 1 : 0,
+                tonemap_type        = FallbackType,
+                tonemap_exposure    = FallbackExposure,
                 ambient_strength    = 0.4f,
             };
 
@@ -2856,15 +3908,16 @@ namespace GameEditor.Framework.Renderer.Server
             var csm = new PbrSkinMorphCsm1.Shaders.pbr_skinning_morphing_csm1_pbr_csm_params_t
             {
                 csm_split_depths = new Vector4(1e9f, 1e9f, 1e9f, 1e9f),
-                csm_bias         = CsmBiasForBackend(),
+                csm_cascade_bias = CsmCascadeBias(),
+                csm_fade_start   = CsmFadeStart(),
                 csm_blend_band   = 0f,
                 csm_pcf_taps     = pcf,
             };
 
-            sg_apply_uniforms(PbrSkinMorphCsm1.Shaders.UB_pbr_skinning_morphing_csm1_pbr_vs_params,       SG_RANGE(ref vs));
+            LowTierUniforms.ApplySkinnedVs(PbrSkinMorphCsm1.Shaders.UB_pbr_skinning_morphing_csm1_pbr_vs_params, in vs, _shaderCache.CurrentLow);
             sg_apply_uniforms(PbrSkinMorphCsm1.Shaders.UB_pbr_skinning_morphing_csm1_pbr_material_params, SG_RANGE(ref matParams));
-            sg_apply_uniforms(PbrSkinMorphCsm1.Shaders.UB_pbr_skinning_morphing_csm1_pbr_light_params,    SG_RANGE(ref lights));
-            sg_apply_uniforms(PbrSkinMorphCsm1.Shaders.UB_pbr_skinning_morphing_csm1_pbr_ibl_params,      SG_RANGE(ref ibl));
+            LowTierUniforms.ApplyPbrLights(PbrSkinMorphCsm1.Shaders.UB_pbr_skinning_morphing_csm1_pbr_light_params, in lights, _shaderCache.CurrentLow);
+            ApplyIbl(PbrSkinMorphCsm1.Shaders.UB_pbr_skinning_morphing_csm1_pbr_ibl_params, ref ibl);
             sg_apply_uniforms(PbrSkinMorphCsm1.Shaders.UB_pbr_skinning_morphing_csm1_pbr_camera_params,   SG_RANGE(ref cam));
             sg_apply_uniforms(PbrSkinMorphCsm1.Shaders.UB_pbr_skinning_morphing_csm1_pbr_rendering_flags, SG_RANGE(ref flags));
             sg_apply_uniforms(PbrSkinMorphCsm1.Shaders.UB_pbr_skinning_morphing_csm1_pbr_csm_params,      SG_RANGE(ref csm));
@@ -2874,14 +3927,14 @@ namespace GameEditor.Framework.Renderer.Server
             sg_view normalMap = mat.NormalMap.id            != 0 ? mat.NormalMap            : _texCache.PlaceholderNormal;
             sg_view occlusion = mat.OcclusionMap.id         != 0 ? mat.OcclusionMap         : _texCache.PlaceholderWhite;
             sg_view emissive  = mat.EmissiveMap.id          != 0 ? mat.EmissiveMap          : _texCache.PlaceholderBlack;
-            sg_view ggxEnv    = iblActive ? _environment!.SpecularCubeView : _texCache.PlaceholderCube;
+            sg_view ggxEnv    = GgxEnv(iblActive);   // the sky's, or the object's reflection probe's (M8c)
             sg_view lambEnv   = iblActive ? _environment!.DiffuseCubeView  : _texCache.PlaceholderCube;
             sg_view lut       = iblActive ? _environment!.GgxLutView        : _texCache.PlaceholderWhite;
             sg_sampler matSmp  = mat.Sampler.id != 0 ? mat.Sampler : _texCache.DefaultSampler;
             sg_sampler cubeSmp = iblActive ? _environment!.CubeSampler : _texCache.DefaultSampler;
             sg_sampler lutSmp  = iblActive ? _environment!.LutSampler  : _texCache.DefaultSampler;
 
-            sg_apply_bindings(new sg_bindings
+            sg_apply_bindings(ClusterBind(new sg_bindings
             {
                 vertex_buffers        = { [0] = mesh.VertexBuffer, [1] = _skinnedInstanceBuf.Buffer },
                 vertex_buffer_offsets = { [1] = instanceByteOffset },
@@ -2914,9 +3967,10 @@ namespace GameEditor.Framework.Renderer.Server
                     [PbrSkinMorphCsm1.Shaders.SMP_pbr_skinning_morphing_csm1_u_jointsSampler_Smp]        = _jointSampler,
                     [PbrSkinMorphCsm1.Shaders.SMP_pbr_skinning_morphing_csm1_u_MorphTargetsSampler_Smp]  = _jointSampler,
                 },
-            });
+            }));
 
-            sg_draw(0u, (uint)mesh.IndexCount, 1u);
+            if (!Diagnostics.FrameDebugger.Enabled || Diagnostics.FrameDebugger.Draw("skinned / " + mat.Name, mesh.IndexCount, 1, "PBR, skinned"))
+                sg_draw((uint)mesh.DrawStart, (uint)mesh.DrawCount, 1u);
             _stats.DrawCalls++;
         }
 
@@ -2925,7 +3979,7 @@ namespace GameEditor.Framework.Renderer.Server
                                                     Resources.SkinnedMesh mesh, int instanceByteOffset,
                                                     PipelineFlags basePipelineFlags, in Matrix4x4 viewProj, Vector3 cameraPos)
         {
-            var mat = (_matReg.GetByKey(smr.MaterialKey) as Materials.PbrMaterial) ?? _skinnedFallbackMat;
+            var mat = (_matReg.GetByKey(smr.MaterialKey) as Materials.PbrMaterial) ?? _defaultMat;
 
             bool blend = mat.AlphaMode == 2;
             PipelineFlags pf = basePipelineFlags;
@@ -2934,6 +3988,7 @@ namespace GameEditor.Framework.Renderer.Server
             sg_apply_pipeline(_shaderCache.GetPbrSkinMorphCsm4Pipeline(pf));
 
             bool useTex = entry.UsesTextureSkinning && entry.JointTextureView.id != 0;
+            if (_shaderCache.CurrentLow && !useTex) return;   // LOW_TIER: no bone array — the joint texture comes next frame
             var vs = new PbrSkinMorphCsm4.Shaders.pbr_skinning_morphing_csm4_pbr_vs_params_t
             {
                 view_proj            = viewProj,
@@ -2941,6 +3996,7 @@ namespace GameEditor.Framework.Renderer.Server
                 use_uniform_skinning = useTex ? 0 : 1,
             };
             vs.csm_vp[0] = _csmCascadeVP[0];
+            vs.csm_normal_offsets = CsmNormalOffsets();
             vs.csm_vp[1] = _csmCascadeVP[1];
             vs.csm_vp[2] = _csmCascadeVP[2];
             vs.csm_vp[3] = _csmCascadeVP[3];
@@ -2949,7 +4005,7 @@ namespace GameEditor.Framework.Renderer.Server
             vs.u_morphWeights[1] = mw1;
             if (!useTex)
             {
-                var bones = entry.Animator?.GetFinalBoneMatrices();
+                var bones = entry.Bones;
                 if (bones != null)
                 {
                     int bc = Math.Min(Math.Min(entry.BoneCount, bones.Length), Animation.AnimationConstants.MAX_BONES);
@@ -2988,12 +4044,14 @@ namespace GameEditor.Framework.Renderer.Server
             }
             lights.ambient_num = new Vector4(0f, 0f, 0f, n);
 
-            var cam = new PbrSkinMorphCsm4.Shaders.pbr_skinning_morphing_csm4_pbr_camera_params_t { u_Camera = cameraPos };
+            var cam = new PbrSkinMorphCsm4.Shaders.pbr_skinning_morphing_csm4_pbr_camera_params_t { u_Camera = cameraPos, u_FogDensity = PostEffects.FogDensity };
 
             bool iblActive = _environment is { IsLoaded: true };
             var ibl = new PbrSkinMorphCsm4.Shaders.pbr_skinning_morphing_csm4_pbr_ibl_params_t
             {
+                u_FogColor          = PostEffects.FogColorPacked,   // Phase H E7: the haze
                 u_EnvIntensity      = iblActive ? _environment!.Intensity : 1f,
+                u_AmbientParams     = _pbrAmbientParams,
                 u_EnvBlurNormalized = 0f,
                 u_MipCount          = iblActive ? _environment!.MipCount : 1,
                 u_EnvRotation       = iblActive ? _environment!.Rotation : Matrix4x4.Identity,
@@ -3049,10 +4107,12 @@ namespace GameEditor.Framework.Renderer.Server
 
             var flags = new PbrSkinMorphCsm4.Shaders.pbr_skinning_morphing_csm4_pbr_rendering_flags_t
             {
-                use_ibl             = iblActive ? 1 : 0,
+                use_ibl             = UseIbl(iblActive),
                 use_punctual_lights = 1,
                 alphamode           = mat.AlphaMode,
-                linear_output       = 0,
+                linear_output       = _hdrPass ? 1 : 0,
+                tonemap_type        = FallbackType,
+                tonemap_exposure    = FallbackExposure,
                 ambient_strength    = 0.4f,
             };
 
@@ -3060,15 +4120,16 @@ namespace GameEditor.Framework.Renderer.Server
             var csm = new PbrSkinMorphCsm4.Shaders.pbr_skinning_morphing_csm4_pbr_csm_params_t
             {
                 csm_split_depths = _csmSplitDepths,
-                csm_bias         = CsmBiasForBackend(),
+                csm_cascade_bias = CsmCascadeBias(),
+                csm_fade_start   = CsmFadeStart(),
                 csm_blend_band   = 0f,
                 csm_pcf_taps     = pcf,
             };
 
-            sg_apply_uniforms(PbrSkinMorphCsm4.Shaders.UB_pbr_skinning_morphing_csm4_pbr_vs_params,       SG_RANGE(ref vs));
+            LowTierUniforms.ApplySkinnedVs(PbrSkinMorphCsm4.Shaders.UB_pbr_skinning_morphing_csm4_pbr_vs_params, in vs, _shaderCache.CurrentLow);
             sg_apply_uniforms(PbrSkinMorphCsm4.Shaders.UB_pbr_skinning_morphing_csm4_pbr_material_params, SG_RANGE(ref matParams));
-            sg_apply_uniforms(PbrSkinMorphCsm4.Shaders.UB_pbr_skinning_morphing_csm4_pbr_light_params,    SG_RANGE(ref lights));
-            sg_apply_uniforms(PbrSkinMorphCsm4.Shaders.UB_pbr_skinning_morphing_csm4_pbr_ibl_params,      SG_RANGE(ref ibl));
+            LowTierUniforms.ApplyPbrLights(PbrSkinMorphCsm4.Shaders.UB_pbr_skinning_morphing_csm4_pbr_light_params, in lights, _shaderCache.CurrentLow);
+            ApplyIbl(PbrSkinMorphCsm4.Shaders.UB_pbr_skinning_morphing_csm4_pbr_ibl_params, ref ibl);
             sg_apply_uniforms(PbrSkinMorphCsm4.Shaders.UB_pbr_skinning_morphing_csm4_pbr_camera_params,   SG_RANGE(ref cam));
             sg_apply_uniforms(PbrSkinMorphCsm4.Shaders.UB_pbr_skinning_morphing_csm4_pbr_rendering_flags, SG_RANGE(ref flags));
             sg_apply_uniforms(PbrSkinMorphCsm4.Shaders.UB_pbr_skinning_morphing_csm4_pbr_csm_params,      SG_RANGE(ref csm));
@@ -3078,14 +4139,14 @@ namespace GameEditor.Framework.Renderer.Server
             sg_view normalMap = mat.NormalMap.id            != 0 ? mat.NormalMap            : _texCache.PlaceholderNormal;
             sg_view occlusion = mat.OcclusionMap.id         != 0 ? mat.OcclusionMap         : _texCache.PlaceholderWhite;
             sg_view emissive  = mat.EmissiveMap.id          != 0 ? mat.EmissiveMap          : _texCache.PlaceholderBlack;
-            sg_view ggxEnv    = iblActive ? _environment!.SpecularCubeView : _texCache.PlaceholderCube;
+            sg_view ggxEnv    = GgxEnv(iblActive);   // the sky's, or the object's reflection probe's (M8c)
             sg_view lambEnv   = iblActive ? _environment!.DiffuseCubeView  : _texCache.PlaceholderCube;
             sg_view lut       = iblActive ? _environment!.GgxLutView        : _texCache.PlaceholderWhite;
             sg_sampler matSmp  = mat.Sampler.id != 0 ? mat.Sampler : _texCache.DefaultSampler;
             sg_sampler cubeSmp = iblActive ? _environment!.CubeSampler : _texCache.DefaultSampler;
             sg_sampler lutSmp  = iblActive ? _environment!.LutSampler  : _texCache.DefaultSampler;
 
-            sg_apply_bindings(new sg_bindings
+            sg_apply_bindings(ClusterBind(new sg_bindings
             {
                 vertex_buffers        = { [0] = mesh.VertexBuffer, [1] = _skinnedInstanceBuf.Buffer },
                 vertex_buffer_offsets = { [1] = instanceByteOffset },
@@ -3118,9 +4179,10 @@ namespace GameEditor.Framework.Renderer.Server
                     [PbrSkinMorphCsm4.Shaders.SMP_pbr_skinning_morphing_csm4_u_jointsSampler_Smp]        = _jointSampler,
                     [PbrSkinMorphCsm4.Shaders.SMP_pbr_skinning_morphing_csm4_u_MorphTargetsSampler_Smp]  = _jointSampler,
                 },
-            });
+            }));
 
-            sg_draw(0u, (uint)mesh.IndexCount, 1u);
+            if (!Diagnostics.FrameDebugger.Enabled || Diagnostics.FrameDebugger.Draw("skinned / " + mat.Name, mesh.IndexCount, 1, "PBR, skinned"))
+                sg_draw((uint)mesh.DrawStart, (uint)mesh.DrawCount, 1u);
             _stats.DrawCalls++;
         }
 
@@ -3138,7 +4200,8 @@ namespace GameEditor.Framework.Renderer.Server
             PipelineFlags pf = basePipelineFlags;
             if (mat.DoubleSided) pf |= PipelineFlags.DoubleSided;
             if (blend)           pf |= PipelineFlags.AlphaBlend;
-            sg_apply_pipeline(_shaderCache.GetPbrCsm1Pipeline(pf));
+            var graphPipe = GraphPipeline(mat, 1, pf, out string graphVariant);
+            sg_apply_pipeline(graphPipe.id != 0 ? graphPipe : _shaderCache.GetPbrCsm1Pipeline(pf));
 
             var vs = new Csm1.Shaders.pbr_csm1_pbr_vs_params_t
             {
@@ -3147,9 +4210,12 @@ namespace GameEditor.Framework.Renderer.Server
                 use_uniform_skinning = 1,
             };
             vs.csm_vp[0] = _directionalShadowViewProj;   // cascade 0 = the slice-0 directional map
+            vs.csm_normal_offsets = CsmNormalOffsets();
 
             var lights = new Csm1.Shaders.pbr_csm1_pbr_light_params_t();
             int n = _lightBuf.Count;
+            if (!_mainWalk)   // the main walk applies the view's block, built once (ApplyViewLights)
+            {
             var span = _lightBuf.ActiveSpan;
             for (int l = 0; l < n; l++)
             {
@@ -3180,13 +4246,16 @@ namespace GameEditor.Framework.Renderer.Server
                 lights.point_shadow_vp[pb + 3] = new Vector4(pm.M41, pm.M42, pm.M43, pm.M44);
             }
             lights.ambient_num = new Vector4(0f, 0f, 0f, n);
+            }
 
-            var cam = new Csm1.Shaders.pbr_csm1_pbr_camera_params_t { u_Camera = cameraPos };
+            var cam = new Csm1.Shaders.pbr_csm1_pbr_camera_params_t { u_Camera = cameraPos, u_FogDensity = PostEffects.FogDensity };
 
             bool iblActive = _environment is { IsLoaded: true };
             var ibl = new Csm1.Shaders.pbr_csm1_pbr_ibl_params_t
             {
+                u_FogColor          = PostEffects.FogColorPacked,   // Phase H E7: the haze
                 u_EnvIntensity      = iblActive ? _environment!.Intensity : 1f,
+                u_AmbientParams     = _pbrAmbientParams,
                 u_EnvBlurNormalized = 0f,
                 u_MipCount          = iblActive ? _environment!.MipCount : 1,
                 u_EnvRotation       = iblActive ? _environment!.Rotation : Matrix4x4.Identity,
@@ -3240,28 +4309,45 @@ namespace GameEditor.Framework.Renderer.Server
                 shadow_ambient_weight        = ShadowAmbientWeight,
             };
 
+            // M8a: a lightmapped entity's own mesh is on a lightmap page: its light from there (docs BAKED_GI_DESIGN.md §3.5)
+
+            int lmPage = _groupLmPage;   // the group's lightmap page (its draws share it)
+
+            sg_view lmLight = lmPage >= 0 ? GI.Lightmaps.LightView(lmPage) : _texCache.PlaceholderBlack;
+
+            sg_view lmDir   = lmPage >= 0 && GI.Lightmaps.Directional ? GI.Lightmaps.DirectionView(lmPage) : _texCache.PlaceholderWhite;
+
+            sg_view lmMask  = lmPage >= 0 ? GI.Lightmaps.MaskView(lmPage) : _texCache.PlaceholderWhite;
+
             var flags = new Csm1.Shaders.pbr_csm1_pbr_rendering_flags_t
             {
-                use_ibl             = iblActive ? 1 : 0,
+                use_ibl             = UseIbl(iblActive),
                 use_punctual_lights = 1,
                 alphamode           = mat.AlphaMode,
-                linear_output       = 0,
+                linear_output       = _hdrPass ? 1 : 0,
+                tonemap_type        = FallbackType,
+                tonemap_exposure    = FallbackExposure,
                 ambient_strength    = 0.4f,
+
+                lightmap_mode       = lmPage < 0 ? 0f : (GI.Lightmaps.Directional ? 2f : 1f) + (_shadowmaskView ? 4f : 0f),   // + 4: the sun's shadow × the mask
             };
 
             int pcf = ShadowQuality >= 2 ? 25 : (ShadowQuality >= 1 ? 9 : 1);
             var csm = new Csm1.Shaders.pbr_csm1_pbr_csm_params_t
             {
                 csm_split_depths = new Vector4(1e9f, 1e9f, 1e9f, 1e9f), // CSM1 → always cascade 0
-                csm_bias         = CsmBiasForBackend(),
+                csm_cascade_bias = CsmCascadeBias(),
+                csm_fade_start   = CsmFadeStart(),
                 csm_blend_band   = 0f,
                 csm_pcf_taps     = pcf,
             };
 
             sg_apply_uniforms(Csm1.Shaders.UB_pbr_csm1_pbr_vs_params,       SG_RANGE(ref vs));
-            sg_apply_uniforms(Csm1.Shaders.UB_pbr_csm1_pbr_material_params, SG_RANGE(ref matParams));
-            sg_apply_uniforms(Csm1.Shaders.UB_pbr_csm1_pbr_light_params,    SG_RANGE(ref lights));
-            sg_apply_uniforms(Csm1.Shaders.UB_pbr_csm1_pbr_ibl_params,      SG_RANGE(ref ibl));
+            if (graphPipe.id != 0) ApplyGraphMaterial(Csm1.Shaders.UB_pbr_csm1_pbr_material_params, ref matParams, mat.Graph!, graphVariant);
+            else sg_apply_uniforms(Csm1.Shaders.UB_pbr_csm1_pbr_material_params, SG_RANGE(ref matParams));
+            if (_mainWalk) ApplyViewLights(Csm1.Shaders.UB_pbr_csm1_pbr_light_params);
+            else LowTierUniforms.ApplyPbrLights(Csm1.Shaders.UB_pbr_csm1_pbr_light_params, in lights, _shaderCache.CurrentLow);
+            ApplyIbl(Csm1.Shaders.UB_pbr_csm1_pbr_ibl_params, ref ibl);
             sg_apply_uniforms(Csm1.Shaders.UB_pbr_csm1_pbr_camera_params,   SG_RANGE(ref cam));
             sg_apply_uniforms(Csm1.Shaders.UB_pbr_csm1_pbr_rendering_flags, SG_RANGE(ref flags));
             sg_apply_uniforms(Csm1.Shaders.UB_pbr_csm1_pbr_csm_params,      SG_RANGE(ref csm));
@@ -3271,7 +4357,7 @@ namespace GameEditor.Framework.Renderer.Server
             sg_view normalMap = mat.NormalMap.id            != 0 ? mat.NormalMap            : _texCache.PlaceholderNormal;
             sg_view occlusion = mat.OcclusionMap.id         != 0 ? mat.OcclusionMap         : _texCache.PlaceholderWhite;
             sg_view emissive  = mat.EmissiveMap.id          != 0 ? mat.EmissiveMap          : _texCache.PlaceholderBlack;
-            sg_view ggxEnv    = iblActive ? _environment!.SpecularCubeView : _texCache.PlaceholderCube;
+            sg_view ggxEnv    = GgxEnv(iblActive);   // the sky's, or the object's reflection probe's (M8c)
             sg_view lambEnv   = iblActive ? _environment!.DiffuseCubeView  : _texCache.PlaceholderCube;
             sg_view lut       = iblActive ? _environment!.GgxLutView        : _texCache.PlaceholderWhite;
             sg_sampler matSmp  = mat.Sampler.id != 0 ? mat.Sampler : _texCache.DefaultSampler;
@@ -3283,7 +4369,7 @@ namespace GameEditor.Framework.Renderer.Server
                 if (sub.IndexCount == 0 || sub.VertexBuffer.id == 0 || sub.IndexBuffer.id == 0)
                     continue;
 
-                sg_apply_bindings(new sg_bindings
+                sg_apply_bindings(ClusterBind(new sg_bindings
                 {
                     vertex_buffers        = { [0] = sub.VertexBuffer, [1] = _instanceBuf.Buffer },
                     vertex_buffer_offsets = { [1] = instanceByteOffset },
@@ -3297,6 +4383,8 @@ namespace GameEditor.Framework.Renderer.Server
                         [Csm1.Shaders.VIEW_pbr_csm1_u_GGXEnvTexture]            = ggxEnv,
                         [Csm1.Shaders.VIEW_pbr_csm1_u_LambertianEnvTexture]     = lambEnv,
                         [Csm1.Shaders.VIEW_pbr_csm1_u_GGXLUTTexture]            = lut,
+                        [Csm1.Shaders.VIEW_pbr_csm1_u_LightmapTexture]    = lmLight,
+                        [Csm1.Shaders.VIEW_pbr_csm1_u_LightmapDirTexture] = lmDir,
                         [Csm1.Shaders.VIEW_pbr_csm1_shadow_atlas]               = _shadowAtlas.TextureView,
                         [Csm1.Shaders.VIEW_pbr_csm1_cube_shadow_array]          = _cubeShadows.TextureView,
                     },
@@ -3312,15 +4400,56 @@ namespace GameEditor.Framework.Renderer.Server
                         [Csm1.Shaders.SMP_pbr_csm1_shadow_atlas_smp]           = _shadowSampler,
                         [Csm1.Shaders.SMP_pbr_csm1_cube_shadow_array_smp]      = _cubeShadowSampler,
                     },
-                });
+                }));
 
-                sg_draw(0u, (uint)sub.IndexCount, (uint)groupSize);
+                if (!Diagnostics.FrameDebugger.Enabled || Diagnostics.FrameDebugger.Draw(System.IO.Path.GetFileName(mesh.SourcePath) + " / " + mat.Name, sub.IndexCount, groupSize, "PBR" + (blend ? ", blended" : "") + (mat.DoubleSided ? ", double-sided" : "")))
+                    sg_draw((uint)sub.IndexStart, (uint)sub.IndexCount, (uint)groupSize);
                 _stats.DrawCalls++;
             }
         }
 
-        // Constant depth bias for the shadow comparison, tuned per backend (plan §CSM table).
-        private static float CsmBiasForBackend() => sg_query_backend() switch
+        // The shadow comparison's depth bias, one a cascade: ShadowBiasTexels texels of it as a world size, in its depth
+        // units - not below the backend's floor. The single map (CSM1): its one value in all four.
+        private static Vector4 CsmCascadeBias()
+        {
+            if (_csmCascadeCount == 1)
+            {
+                float b = _dirShadowDepthRange > 0f ? MathF.Max(CsmBiasFloor(), ShadowBiasTexels * _dirShadowTexelWorld / _dirShadowDepthRange) : CsmBiasConstant();
+                return new Vector4(b);
+            }
+            Span<float> v = stackalloc float[4];
+            for (int c = 0; c < 4; c++)
+            {
+                int k = Math.Min(c, CsmComputer.MaxCascades - 1);
+                v[c] = _csm.DepthRange[k] > 0f ? MathF.Max(CsmBiasFloor(), ShadowBiasTexels * _csm.TexelWorld[k] / _csm.DepthRange[k]) : CsmBiasConstant();
+            }
+            return new Vector4(v[0], v[1], v[2], v[3]);
+        }
+
+        /// <summary>
+        /// How far the cascades reach from the camera, world units (a quality level's Shadow Distance): they are fitted to
+        /// the nearer of it and the camera's far plane; the sun's shadow fades out over its last tenth.
+        /// </summary>
+        public static float ShadowDistance { get; set; } = 150f;
+
+        // The view depth where the sun's shadow starts to fade (the last tenth of the cascades' reach); none for one map.
+        private static float CsmFadeStart() => _csmCascadeCount > 1 ? 0.9f * _csm.SplitDepths[_csmCascadeCount - 1] : 1e30f;
+
+        /// <summary>How far the shadow lookup is pushed along a surface's normal, in texels of the single map (a world size).</summary>
+        public static float ShadowNormalOffsetTexels { get; set; } = 1.2f;
+
+        // The normal offset of the shadow lookup, world units, one a cascade: ShadowNormalOffsetTexels of its texels.
+        private static Vector4 CsmNormalOffsets()
+        {
+            if (_csmCascadeCount == 1) return new Vector4(_dirShadowTexelWorld > 0f ? ShadowNormalOffsetTexels * _dirShadowTexelWorld : 0.04f);
+            return new Vector4(ShadowNormalOffsetTexels * _csm.TexelWorld[0], ShadowNormalOffsetTexels * _csm.TexelWorld[1],
+                               ShadowNormalOffsetTexels * _csm.TexelWorld[2], ShadowNormalOffsetTexels * _csm.TexelWorld[3]);
+        }
+
+        // The least depth bias a backend's depth buffer resolves (a few steps of it).
+        private static float CsmBiasFloor() => sg_query_backend() == Sokol.SG.sg_backend.SG_BACKEND_GLES3 ? 0.0001f : 0.00002f;
+
+        private static float CsmBiasConstant() => sg_query_backend() switch
         {
             Sokol.SG.sg_backend.SG_BACKEND_METAL_MACOS or
             Sokol.SG.sg_backend.SG_BACKEND_METAL_IOS or
@@ -3345,7 +4474,8 @@ namespace GameEditor.Framework.Renderer.Server
             PipelineFlags pf = basePipelineFlags;
             if (mat.DoubleSided) pf |= PipelineFlags.DoubleSided;
             if (blend)           pf |= PipelineFlags.AlphaBlend;
-            sg_apply_pipeline(_shaderCache.GetPbrCsm4Pipeline(pf));
+            var graphPipe = GraphPipeline(mat, 4, pf, out string graphVariant);
+            sg_apply_pipeline(graphPipe.id != 0 ? graphPipe : _shaderCache.GetPbrCsm4Pipeline(pf));
 
             var vs = new Csm4.Shaders.pbr_csm4_pbr_vs_params_t
             {
@@ -3354,12 +4484,15 @@ namespace GameEditor.Framework.Renderer.Server
                 use_uniform_skinning = 1,
             };
             vs.csm_vp[0] = _csmCascadeVP[0];
+            vs.csm_normal_offsets = CsmNormalOffsets();
             vs.csm_vp[1] = _csmCascadeVP[1];
             vs.csm_vp[2] = _csmCascadeVP[2];
             vs.csm_vp[3] = _csmCascadeVP[3];
 
             var lights = new Csm4.Shaders.pbr_csm4_pbr_light_params_t();
             int n = _lightBuf.Count;
+            if (!_mainWalk)   // the main walk applies the view's block, built once (ApplyViewLights)
+            {
             var span = _lightBuf.ActiveSpan;
             for (int l = 0; l < n; l++)
             {
@@ -3390,13 +4523,16 @@ namespace GameEditor.Framework.Renderer.Server
                 lights.point_shadow_vp[pb + 3] = new Vector4(pm.M41, pm.M42, pm.M43, pm.M44);
             }
             lights.ambient_num = new Vector4(0f, 0f, 0f, n);
+            }
 
-            var cam = new Csm4.Shaders.pbr_csm4_pbr_camera_params_t { u_Camera = cameraPos };
+            var cam = new Csm4.Shaders.pbr_csm4_pbr_camera_params_t { u_Camera = cameraPos, u_FogDensity = PostEffects.FogDensity };
 
             bool iblActive = _environment is { IsLoaded: true };
             var ibl = new Csm4.Shaders.pbr_csm4_pbr_ibl_params_t
             {
+                u_FogColor          = PostEffects.FogColorPacked,   // Phase H E7: the haze
                 u_EnvIntensity      = iblActive ? _environment!.Intensity : 1f,
+                u_AmbientParams     = _pbrAmbientParams,
                 u_EnvBlurNormalized = 0f,
                 u_MipCount          = iblActive ? _environment!.MipCount : 1,
                 u_EnvRotation       = iblActive ? _environment!.Rotation : Matrix4x4.Identity,
@@ -3450,28 +4586,45 @@ namespace GameEditor.Framework.Renderer.Server
                 shadow_ambient_weight        = ShadowAmbientWeight,
             };
 
+            // M8a: a lightmapped entity's own mesh is on a lightmap page: its light from there (docs BAKED_GI_DESIGN.md §3.5)
+
+            int lmPage = _groupLmPage;   // the group's lightmap page (its draws share it)
+
+            sg_view lmLight = lmPage >= 0 ? GI.Lightmaps.LightView(lmPage) : _texCache.PlaceholderBlack;
+
+            sg_view lmDir   = lmPage >= 0 && GI.Lightmaps.Directional ? GI.Lightmaps.DirectionView(lmPage) : _texCache.PlaceholderWhite;
+
+            sg_view lmMask  = lmPage >= 0 ? GI.Lightmaps.MaskView(lmPage) : _texCache.PlaceholderWhite;
+
             var flags = new Csm4.Shaders.pbr_csm4_pbr_rendering_flags_t
             {
-                use_ibl             = iblActive ? 1 : 0,
+                use_ibl             = UseIbl(iblActive),
                 use_punctual_lights = 1,
                 alphamode           = mat.AlphaMode,
-                linear_output       = 0,
+                linear_output       = _hdrPass ? 1 : 0,
+                tonemap_type        = FallbackType,
+                tonemap_exposure    = FallbackExposure,
                 ambient_strength    = 0.4f,
+
+                lightmap_mode       = lmPage < 0 ? 0f : (GI.Lightmaps.Directional ? 2f : 1f) + (_shadowmaskView ? 4f : 0f),   // + 4: the sun's shadow × the mask
             };
 
             int pcf = ShadowQuality >= 2 ? 25 : (ShadowQuality >= 1 ? 9 : 1);
             var csm = new Csm4.Shaders.pbr_csm4_pbr_csm_params_t
             {
                 csm_split_depths = _csmSplitDepths,
-                csm_bias         = CsmBiasForBackend(),
+                csm_cascade_bias = CsmCascadeBias(),
+                csm_fade_start   = CsmFadeStart(),
                 csm_blend_band   = 0f,
                 csm_pcf_taps     = pcf,
             };
 
             sg_apply_uniforms(Csm4.Shaders.UB_pbr_csm4_pbr_vs_params,       SG_RANGE(ref vs));
-            sg_apply_uniforms(Csm4.Shaders.UB_pbr_csm4_pbr_material_params, SG_RANGE(ref matParams));
-            sg_apply_uniforms(Csm4.Shaders.UB_pbr_csm4_pbr_light_params,    SG_RANGE(ref lights));
-            sg_apply_uniforms(Csm4.Shaders.UB_pbr_csm4_pbr_ibl_params,      SG_RANGE(ref ibl));
+            if (graphPipe.id != 0) ApplyGraphMaterial(Csm4.Shaders.UB_pbr_csm4_pbr_material_params, ref matParams, mat.Graph!, graphVariant);
+            else sg_apply_uniforms(Csm4.Shaders.UB_pbr_csm4_pbr_material_params, SG_RANGE(ref matParams));
+            if (_mainWalk) ApplyViewLights(Csm4.Shaders.UB_pbr_csm4_pbr_light_params);
+            else LowTierUniforms.ApplyPbrLights(Csm4.Shaders.UB_pbr_csm4_pbr_light_params, in lights, _shaderCache.CurrentLow);
+            ApplyIbl(Csm4.Shaders.UB_pbr_csm4_pbr_ibl_params, ref ibl);
             sg_apply_uniforms(Csm4.Shaders.UB_pbr_csm4_pbr_camera_params,   SG_RANGE(ref cam));
             sg_apply_uniforms(Csm4.Shaders.UB_pbr_csm4_pbr_rendering_flags, SG_RANGE(ref flags));
             sg_apply_uniforms(Csm4.Shaders.UB_pbr_csm4_pbr_csm_params,      SG_RANGE(ref csm));
@@ -3481,7 +4634,7 @@ namespace GameEditor.Framework.Renderer.Server
             sg_view normalMap = mat.NormalMap.id            != 0 ? mat.NormalMap            : _texCache.PlaceholderNormal;
             sg_view occlusion = mat.OcclusionMap.id         != 0 ? mat.OcclusionMap         : _texCache.PlaceholderWhite;
             sg_view emissive  = mat.EmissiveMap.id          != 0 ? mat.EmissiveMap          : _texCache.PlaceholderBlack;
-            sg_view ggxEnv    = iblActive ? _environment!.SpecularCubeView : _texCache.PlaceholderCube;
+            sg_view ggxEnv    = GgxEnv(iblActive);   // the sky's, or the object's reflection probe's (M8c)
             sg_view lambEnv   = iblActive ? _environment!.DiffuseCubeView  : _texCache.PlaceholderCube;
             sg_view lut       = iblActive ? _environment!.GgxLutView        : _texCache.PlaceholderWhite;
             sg_sampler matSmp  = mat.Sampler.id != 0 ? mat.Sampler : _texCache.DefaultSampler;
@@ -3493,7 +4646,7 @@ namespace GameEditor.Framework.Renderer.Server
                 if (sub.IndexCount == 0 || sub.VertexBuffer.id == 0 || sub.IndexBuffer.id == 0)
                     continue;
 
-                sg_apply_bindings(new sg_bindings
+                sg_apply_bindings(ClusterBind(new sg_bindings
                 {
                     vertex_buffers        = { [0] = sub.VertexBuffer, [1] = _instanceBuf.Buffer },
                     vertex_buffer_offsets = { [1] = instanceByteOffset },
@@ -3507,6 +4660,8 @@ namespace GameEditor.Framework.Renderer.Server
                         [Csm4.Shaders.VIEW_pbr_csm4_u_GGXEnvTexture]            = ggxEnv,
                         [Csm4.Shaders.VIEW_pbr_csm4_u_LambertianEnvTexture]     = lambEnv,
                         [Csm4.Shaders.VIEW_pbr_csm4_u_GGXLUTTexture]            = lut,
+                        [Csm4.Shaders.VIEW_pbr_csm4_u_LightmapTexture]    = lmLight,
+                        [Csm4.Shaders.VIEW_pbr_csm4_u_LightmapDirTexture] = lmDir,
                         [Csm4.Shaders.VIEW_pbr_csm4_shadow_atlas]               = _shadowAtlas.TextureView,
                         [Csm4.Shaders.VIEW_pbr_csm4_cube_shadow_array]          = _cubeShadows.TextureView,
                     },
@@ -3522,11 +4677,21 @@ namespace GameEditor.Framework.Renderer.Server
                         [Csm4.Shaders.SMP_pbr_csm4_shadow_atlas_smp]           = _shadowSampler,
                         [Csm4.Shaders.SMP_pbr_csm4_cube_shadow_array_smp]      = _cubeShadowSampler,
                     },
-                });
+                }));
 
-                sg_draw(0u, (uint)sub.IndexCount, (uint)groupSize);
+                if (!Diagnostics.FrameDebugger.Enabled || Diagnostics.FrameDebugger.Draw(System.IO.Path.GetFileName(mesh.SourcePath) + " / " + mat.Name, sub.IndexCount, groupSize, "PBR" + (blend ? ", blended" : "") + (mat.DoubleSided ? ", double-sided" : "")))
+                    sg_draw((uint)sub.IndexStart, (uint)sub.IndexCount, (uint)groupSize);
                 _stats.DrawCalls++;
             }
+        }
+
+        /// <summary>True when a sub-mesh brings its own (.mtl) material: the mesh is then drawn by the Blinn-Phong path.</summary>
+        private static bool HasSubMeshMaterial(MeshResource mesh, bool disableSubMeshMaterial)
+        {
+            if (disableSubMeshMaterial) return false;
+            foreach (MeshSubResource sub in mesh.SubMeshes)
+                if (sub.MaterialKey.Length > 0 && _matReg.GetByKey(sub.MaterialKey) is BlinnPhongMaterial) return true;
+            return false;
         }
 
         private static BlinnPhongMaterial? ResolveSubMeshMaterial(
@@ -3569,7 +4734,7 @@ namespace GameEditor.Framework.Renderer.Server
             float minY = centerLS.Y - boxHalf;
 
             // Texel-snap the box origin in light space so edges don't crawl when casters move.
-            float worldPerTexel = (2f * boxHalf) / ShadowAtlas.SliceSize;
+            float worldPerTexel = (2f * boxHalf) / _shadowAtlas.SliceSize;
             minX = MathF.Floor(minX / worldPerTexel) * worldPerTexel;
             minY = MathF.Floor(minY / worldPerTexel) * worldPerTexel;
             float maxX = minX + 2f * boxHalf;
@@ -3581,8 +4746,19 @@ namespace GameEditor.Framework.Renderer.Server
             float far  = centerDepth + radius + DepthExtension;
 
             Matrix4x4 proj = Matrix4x4.CreateOrthographicOffCenter(minX, maxX, minY, maxY, near, far);
+            _dirShadowTexelWorld = worldPerTexel;
+            _dirShadowDepthRange = far - near;
             return lightView * proj;
         }
+
+        // The single directional map's texel (world units) and depth range: its depth bias is a world size, in texels.
+        private static float _dirShadowTexelWorld, _dirShadowDepthRange;
+
+        /// <summary>
+        /// The directional shadow's depth bias in texels of its map (a world size). A fixed number in depth units grew with
+        /// the map's depth range (casters' extent + 50 m): ~5-6 cm of lit floor at a contact, a ring under a ball.
+        /// </summary>
+        public static float ShadowBiasTexels { get; set; } = 0.8f;
 
         /// <summary>
         /// World-space AABB of all active, visible, shadow-casting meshes.
@@ -3614,7 +4790,35 @@ namespace GameEditor.Framework.Renderer.Server
             return any;
         }
 
-        private static Matrix4x4 BuildSpotShadowViewProj(Vector3 position, Vector3 direction, float range, float outerAngleRad)
+        /// <summary>
+        /// The near plane of a spot or point light's shadow: as far as its range allows (10 %, at least 0.5 — depth
+        /// precision, see BuildSpotShadowViewProj), but nearer when a shadow caster is: a caster in front of the near
+        /// plane is cut out of the shadow map and casts nothing (a post 1.3 m from a light of range 14 had no shadow,
+        /// 2026-11-14). 90 % of the distance to the nearest caster's bounds, never under 0.05; a caster whose bounds hold
+        /// the light (a room, a level) does not count — its walls are as far as they are, and the near plane stays as
+        /// before. With no caster that near, the shadow is the same as before.
+        /// </summary>
+        private static float ShadowNear(ECSWorld world, Vector3 lightPos, float range)
+        {
+            float near = MathF.Max(0.5f, MathF.Max(range, 0.1f) * 0.1f);
+            foreach (var row in world.Query<ActiveFlag, MeshRenderer, Transform>()
+                                     .Enumerate<ActiveFlag, MeshRenderer, Transform>())
+            {
+                if (!row.Item1.Value.Active) continue;
+                ref readonly var mr = ref row.Item2.Value;
+                if (!mr.Visible || !mr.CastsShadows) continue;
+                MeshResource? mesh = _meshReg.GetByPath(mr.MeshPath);
+                if (mesh == null) continue;
+                Aabb box = mesh.LocalBounds.Transform(Transform.GetWorldMatrix(world, row.Item3.Value));
+                Vector3 nearest = Vector3.Clamp(lightPos, box.Min, box.Max);
+                float d = Vector3.Distance(lightPos, nearest);
+                if (d <= 0f) continue;                       // the light inside its bounds
+                if (d * 0.9f < near) near = MathF.Max(0.05f, d * 0.9f);
+            }
+            return near;
+        }
+
+        private static Matrix4x4 BuildSpotShadowViewProj(Vector3 position, Vector3 direction, float range, float outerAngleRad, float nearPlane)
         {
             Vector3 target = position + direction;
             Vector3 up = Vector3.UnitY;
@@ -3627,15 +4831,14 @@ namespace GameEditor.Framework.Renderer.Server
             // nearly the whole [0,1] depth range into the first few percent of distance,
             // which inflates the effective world-space depth bias near the far plane and
             // makes short occluders (e.g. a cube on the floor) stop casting shadows.
-            // Keep the near plane as large as the range allows to preserve precision.
-            // (Orthographic directional shadows have linear depth and don't need this.)
-            float nearPlane = MathF.Max(0.5f, farPlane * 0.1f);
+            // Keep the near plane as large as the range allows to preserve precision — and no farther than the
+            // nearest caster (ShadowNear). (Orthographic directional shadows have linear depth and don't need this.)
             Matrix4x4 view = Matrix4x4.CreateLookAt(position, target, up);
             Matrix4x4 proj = Matrix4x4.CreatePerspectiveFieldOfView(fov, 1f, nearPlane, farPlane);
             return view * proj;
         }
 
-        private static Matrix4x4 BuildPointShadowFaceViewProj(Vector3 position, int faceIndex, float range)
+        private static Matrix4x4 BuildPointShadowFaceViewProj(Vector3 position, int faceIndex, float range, float nearPlane)
         {
             Vector3 dir;
             Vector3 up;
@@ -3649,10 +4852,9 @@ namespace GameEditor.Framework.Renderer.Server
                 default: dir = -Vector3.UnitZ; up = -Vector3.UnitY; break;
             }
 
-            // See BuildSpotShadowViewProj: a larger near plane preserves perspective
+            // See BuildSpotShadowViewProj and ShadowNear: a larger near plane preserves perspective
             // depth precision so the constant shader bias stays small in world space.
             float farPlane  = MathF.Max(range, 0.1f);
-            float nearPlane = MathF.Max(0.5f, farPlane * 0.1f);
             Matrix4x4 view = Matrix4x4.CreateLookAt(position, position + dir, up);
             Matrix4x4 proj = Matrix4x4.CreatePerspectiveFieldOfView(MathF.PI * 0.5f, 1f, nearPlane, farPlane);
             return view * proj;
@@ -3661,7 +4863,7 @@ namespace GameEditor.Framework.Renderer.Server
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static void TryInsertTopLight(in Light light, float score)
         {
-            if (_topLightCount < RenderingConstants.MAX_LIGHTS)
+            if (_topLightCount < _topLightCap)
             {
                 int insert = _topLightCount;
                 while (insert > 0 && score > _topLightScores[insert - 1]) insert--;
@@ -3677,11 +4879,11 @@ namespace GameEditor.Framework.Renderer.Server
             }
 
             // Already full: drop low-priority light immediately.
-            if (score <= _topLightScores[RenderingConstants.MAX_LIGHTS - 1]) return;
+            if (score <= _topLightScores[_topLightCap - 1]) return;
 
-            int at = RenderingConstants.MAX_LIGHTS - 1;
+            int at = _topLightCap - 1;
             while (at > 0 && score > _topLightScores[at - 1]) at--;
-            for (int i = RenderingConstants.MAX_LIGHTS - 1; i > at; i--)
+            for (int i = _topLightCap - 1; i > at; i--)
             {
                 _topLights[i] = _topLights[i - 1];
                 _topLightScores[i] = _topLightScores[i - 1];

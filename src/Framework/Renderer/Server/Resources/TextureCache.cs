@@ -71,7 +71,7 @@ namespace GameEditor.Framework.Renderer.Server.Resources
         /// sample — required for PBR base-colour and emissive maps (colour data); leave false
         /// for data maps (normal, metallic-roughness, occlusion).
         /// </summary>
-        public sg_view LoadFromBytes(string key, ReadOnlySpan<byte> data, bool srgb = false)
+        public sg_view LoadFromBytes(string key, ReadOnlySpan<byte> data, bool srgb = false, bool redOnly = false)
         {
             if (_map.TryGetValue(key, out var existing))
             {
@@ -79,29 +79,55 @@ namespace GameEditor.Framework.Renderer.Server.Resources
                 return existing.View;
             }
 
-            int w = 0, h = 0, ch = 0;
-            byte* pixels = StbImage.stbi_load_csharp(
-                in data[0], data.Length, ref w, ref h, ref ch, 4);
+            // Without sokol_gfx (a tool that runs with no window) there is nothing to upload to: no view.
+            // The caller still records the texture's path on its material.
+            if (!sg_isvalid()) return default;
 
-            if (pixels == null)
+            int w = 0, h = 0, ch = 0;
+            byte* pixels = null;
+            byte[]? svgPixels = null;
+            ReadOnlySpan<byte> pixelSpan;
+            if (GameEditor.Framework.Assets.SvgRaster.IsSvg(data))
             {
-                Console.Error.WriteLine($"[TextureCache] stbi_load failed for '{key}'");
-                return PlaceholderWhite;
+                // G8.4 D2: an .svg, rasterized now at its own pixel size (docs TEXT3D_SVG_DRAW_DESIGN.md §5b).
+                svgPixels = GameEditor.Framework.Assets.SvgRaster.Rasterize(data, 1f, out w, out h);
+                if (svgPixels == null)
+                {
+                    Console.Error.WriteLine($"[TextureCache] the SVG '{key}' could not be read");
+                    return PlaceholderWhite;
+                }
+                pixelSpan = svgPixels;
+            }
+            else
+            {
+                pixels = StbImage.stbi_load_csharp(in data[0], data.Length, ref w, ref h, ref ch, 4);
+                if (pixels == null)
+                {
+                    Console.Error.WriteLine($"[TextureCache] stbi_load failed for '{key}'");
+                    return PlaceholderWhite;
+                }
+                pixelSpan = new ReadOnlySpan<byte>(pixels, w * h * 4);
             }
 
-            var pixelSpan = new ReadOnlySpan<byte>(pixels, w * h * 4);
-
+            // redOnly: the red channel alone, one byte a texel (R8: a quarter of the memory - a lightmap's shadowmask)
+            byte[]? red = null;
+            if (redOnly)
+            {
+                red = GC.AllocateUninitializedArray<byte>(w * h, pinned: true);   // pinned: SG_RANGE takes its address
+                for (int i = 0; i < red.Length; i++) red[i] = pixelSpan[i * 4];
+                pixelSpan = red;
+            }
             var imgDesc = new sg_image_desc
             {
                 width        = w,
                 height       = h,
-                pixel_format = srgb ? SG_PIXELFORMAT_SRGB8A8 : SG_PIXELFORMAT_RGBA8,
+                pixel_format = redOnly ? SG_PIXELFORMAT_R8 : srgb ? SG_PIXELFORMAT_SRGB8A8 : SG_PIXELFORMAT_RGBA8,
                 label        = key
             };
             imgDesc.data.mip_levels[0] = SG_RANGE(pixelSpan);
 
             sg_image img = sg_make_image(imgDesc);
-            StbImage.stbi_image_free_csharp(pixels);
+            if (pixels != null) StbImage.stbi_image_free_csharp(pixels);
 
             sg_view view = sg_make_view(new sg_view_desc
             {
@@ -115,11 +141,16 @@ namespace GameEditor.Framework.Renderer.Server.Resources
                 View     = view,
                 Sampler  = DefaultSampler,
                 RefCount = 1,
-                Key      = key
+                Key      = key,
+                Width    = w,
+                Height   = h
             };
             _map[key] = res;
             return view;
         }
+
+        /// <summary>The texture cached under <paramref name="key"/> (its view and its size), or null.</summary>
+        public TextureResource? Find(string key) => _map.TryGetValue(key, out var r) ? r : null;
 
         /// <summary>Decrement ref-count. Destroys GPU resources when count reaches zero.</summary>
         public void Release(string key)
@@ -133,6 +164,24 @@ namespace GameEditor.Framework.Renderer.Server.Resources
 
             res.Destroy();
             _map.Remove(key);
+        }
+
+        /// <summary>
+        /// Destroys every texture whose key starts with <paramref name="prefix"/> ("Models/ship.glb#img"), whatever
+        /// its count: the images of a model file that is read again. What still held one of their views must be
+        /// given the new one (the file's materials are replaced with it).
+        /// </summary>
+        public void DropPrefix(string prefix)
+        {
+            List<string>? keys = null;
+            foreach (string key in _map.Keys)
+                if (key.StartsWith(prefix, StringComparison.Ordinal)) (keys ??= new List<string>()).Add(key);
+            if (keys == null) return;
+            foreach (string key in keys)
+            {
+                _map[key].Destroy();
+                _map.Remove(key);
+            }
         }
 
         /// <summary>Look up a view by cache key. Returns PlaceholderWhite if not found.</summary>

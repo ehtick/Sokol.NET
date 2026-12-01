@@ -5,6 +5,9 @@
 //   - `view_proj` + `eye_pos` are combined with animation params in a single UBO so
 //     the binding-0 slot remains consistent with the rest of the Framework shaders.
 
+#ifdef LOW_TIER
+#define MAX_BONES 1     // LOW_TIER: every skinned mesh takes the joint-texture path (use_uniform_skinning = 0)
+#endif
 #ifndef MAX_BONES
 #define MAX_BONES 128   // Must match RenderingConstants.MAX_BONES
 #endif
@@ -39,6 +42,9 @@ layout(binding=0) uniform pbr_vs_params {
     int  _pad1;
     int  _pad2;
     int  _pad3;
+
+    // Each cascade's normal offset, world units: the shadow lookup pushed along the surface normal (RenderingServer).
+    vec4 csm_normal_offsets;
 
 #ifdef SKINNING
     // Bone matrices for Path A (use_uniform_skinning == 1).
@@ -75,4 +81,10 @@ layout(binding=11) uniform sampler   u_jointsSampler_Smp;
 @image_sample_type u_MorphTargetsSampler_Tex unfilterable_float
 @sampler_type u_MorphTargetsSampler_Smp nonfiltering
 layout(binding=9) uniform texture2DArray u_MorphTargetsSampler_Tex;
+#ifdef CLUSTERED
+// Forward+ takes sampler slot 9 for its cluster texture (pbr_fs_uniforms.glsl): the morph texture is read through the
+// joint texture's sampler, the same non-filtering one (RenderingServer binds _jointSampler to both).
+#define u_MorphTargetsSampler_Smp u_jointsSampler_Smp
+#else
 layout(binding=9) uniform sampler        u_MorphTargetsSampler_Smp;
+#endif

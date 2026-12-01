@@ -80,13 +80,28 @@ layout(binding=1) uniform pbr_material_params {
     float debug_view_mode;
     // Game-style punch: 0 = off (physical), 1 = shadows fully darken the IBL ambient.
     float shadow_ambient_weight;
+    // GRAPH_PARAMS  (a shader graph's compiler puts its vec4 graph_params[8] here: a graph's copy only - the engine's
+    // block is unchanged, the LOW_TIER one has no room to spare)
 };
 
 // ─── Lights (binding=2) — packed GpuLight[32] ────────────────────────────────
+// LOW_TIER: the variant for a GPU that refuses the full block — e.g. the PowerVR GE8320 (Redmi 6A), whose
+// 1024 fragment uniform components cannot hold the 257 vec4 below. 16 lights, 4 spot-shadow matrices
+// (atlas slices 4-7) and 1 point-shadow light; the engine packs its full block into this one
+// (LowTierUniforms.cs, whose numbers must match these). Made only when the full shader fails to compile.
+#ifdef LOW_TIER
+#define LIGHT_VEC4S        64   // 16 lights x 4 vec4s
+#define SPOT_SHADOW_VEC4S  16   // 4 spot matrices x 4 rows
+#define POINT_SHADOW_VEC4S 24   // 1 point light x 6 faces x 4 rows
+#else
+#define LIGHT_VEC4S        128
+#define SPOT_SHADOW_VEC4S  32
+#define POINT_SHADOW_VEC4S 96
+#endif
 layout(binding=2) uniform pbr_light_params {
-    vec4  lights_data[128];     // 32 lights × 4 vec4s
-    vec4  spot_shadow_vp[32];   // 8 spot matrices × 4 rows (shadow atlas slices 4-11)
-    vec4  point_shadow_vp[96];  // 4 point lights × 6 faces × 4 rows
+    vec4  lights_data[LIGHT_VEC4S];          // 32 lights × 4 vec4s
+    vec4  spot_shadow_vp[SPOT_SHADOW_VEC4S];   // 8 spot matrices × 4 rows (shadow atlas slices 4-11)
+    vec4  point_shadow_vp[POINT_SHADOW_VEC4S]; // 4 point lights × 6 faces × 4 rows
     vec4  ambient_num;          // xyz = ambient colour, w = float(numLights)
 };
 
@@ -95,18 +110,24 @@ layout(binding=3) uniform pbr_ibl_params {
     float u_EnvIntensity;
     float u_EnvBlurNormalized;
     int   u_MipCount;
-    float _ibl_pad;
+    int   u_FogColor;      // Phase H E7: the haze's colour, sRGB 5 bits each, r<<10 | g<<5 | b (at most 32767: a GLES GPU
+                           // keeps only 16 bits of it - a Galaxy A71 did - and mediump floats hold no more) (the old pad: same size)
     mat4  u_EnvRotation;
     ivec2 u_TransmissionFramebufferSize;
     mat4  u_ViewMatrix;
     mat4  u_ProjectionMatrix;
     mat4  u_ModelMatrix;   // per-instance model; C# sets to current draw's model
+    vec4  u_AmbientParams; // Environment ambient: diffuse IBL × x + yzw (Sky: x = energy; Color: yzw = colour × energy)
+    vec4  u_ReflBoxMin;    // M8c: the reflection probe's box (world); w = 1: box projection
+    vec4  u_ReflBoxMax;
+    vec4  u_ReflPos;       // its capture point; w = 1: its cube is the one bound (view 5)
+    vec4  u_ProbeSH[9];    // M8b: this object's light from the baked light probes (AmbientSH.Pack); [2].w = 1 when on
 };
 
 // ─── Camera (binding=4) ──────────────────────────────────────────────────────
 layout(binding=4) uniform pbr_camera_params {
     vec3  u_Camera;
-    float _cam_pad;
+    float u_FogDensity;    // Phase H E7: the haze, exp2 of distance x this; 0 = none (the block's old pad: same size)
 };
 
 // ─── Rendering flags (binding=5) ─────────────────────────────────────────────
@@ -116,16 +137,17 @@ layout(binding=5) uniform pbr_rendering_flags {
     int   alphamode;        // 0=opaque, 1=mask, 2=blend
     int   linear_output;    // 1 = HDR output (no tonemap); tonemap done in post-process pass
     float ambient_strength; // fallback ambient when IBL is off
-    float _rf_pad0;
-    float _rf_pad1;
-    float _rf_pad2;
+    float tonemap_type;     // G8.3, a GPU without float targets: the curve in the shader's own output (0 none, 2 ACES, 3 Neutral)
+    float tonemap_exposure; // ... and the exposure (× before the curve; 1 = none)
+    float lightmap_mode;    // M8a: 0 none, 1 a lightmap, 2 a directional lightmap (static variants only); + 4: the shadowmask
 };
 
 // ─── CSM (binding=6, conditional) ────────────────────────────────────────────
 #if CSM_CASCADES > 0
 layout(binding=6) uniform pbr_csm_params {
     vec4  csm_split_depths;     // x,y,z,w = cascade 0..3 split depths (view-space far edge)
-    float csm_bias;
+    vec4  csm_cascade_bias;     // each cascade's depth bias, in its depth units (texels of it as a world size)
+    float csm_fade_start;       // view depth where the sun's shadow starts to fade out (to the last split)
     float csm_blend_band;       // depth range over which to blend between cascades
     int   csm_pcf_taps;         // 1, 9, or 25
     float _csm_pad;
@@ -195,6 +217,42 @@ layout(binding=8)  uniform samplerShadow   cube_shadow_array_smp;
 #else
 layout(binding=11) uniform texture2DArray  cube_shadow_array;
 layout(binding=11) uniform samplerShadow   cube_shadow_array_smp;
+#endif
+#endif
+
+// ─── Forward+ (binding=7 block, binding=12 texture, sampler 9; CLUSTERED only) ──
+// G8.2 (examples/GameEditor/docs/CLUSTERED_LIGHTING_DESIGN.md): the view's lights and its clusters' light masks in
+// one RGBA32F texture, 64 texels wide (ClusterData.cs) — the lights first (4 texels a light, laid out as
+// lights_data), then each cluster's mask (16 bits a float, cluster_params.w words a cluster, 4 words a texel).
+// The clusters: 16 x 9 tiles in NDC, 24 depth slices (ClusterBuilder.cs, whose formula ClusterOf is the one below).
+// Read with texelFetch only: unfilterable float + a non-filtering sampler (slot 9: the morph texture shares the
+// joint sampler in these variants, pbr_vs_uniforms.glsl). The tags stay outside the #ifdef (sokol-shdc reads them first).
+@image_sample_type cluster_tex unfilterable_float
+@sampler_type cluster_smp nonfiltering
+#ifdef CLUSTERED
+layout(binding=7) uniform pbr_cluster_params {
+    mat4  cluster_view_proj;
+    vec4  cluster_params;   // x = near, y = 24 / ln(far / near), z = the first mask texel, w = 16-bit words a cluster
+};
+layout(binding=12) uniform texture2D cluster_tex;
+layout(binding=9)  uniform sampler   cluster_smp;
+vec4 cluster_texel(int i) { return texelFetch(sampler2D(cluster_tex, cluster_smp), ivec2(i & 63, i >> 6), 0); }
+#define LIGHT_DATA(i, k) cluster_texel((i) * 4 + (k))
+#else
+#define LIGHT_DATA(i, k) lights_data[(i) * 4 + (k)]
+#endif
+
+// ─── Lightmaps (M8a, docs BAKED_GI_DESIGN.md §3.5): static meshes only ───────────
+// The page (RGBM, range 8, linear) and, directional, its dominant direction. No sampler slot is free (sokol's 12 are
+// taken): they are read with the GGX LUT's sampler (linear, clamp).
+#if !defined(SKINNING) && !defined(MORPHING) && !defined(TRANSMISSION)
+#define LIGHTMAPS 1
+layout(binding=13) uniform texture2D u_LightmapTexture;
+layout(binding=14) uniform texture2D u_LightmapDirTexture;
+// The shadowmask (the quality level's): the bake's sun visibility (red) - its shadow on this surface of the lightmapped
+// ones, which its real-time map then leaves out.
+#if CSM_CASCADES == 0
+layout(binding=15) uniform texture2D u_ShadowmaskTexture;
 #endif
 #endif
 
