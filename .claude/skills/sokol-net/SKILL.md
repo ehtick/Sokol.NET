@@ -3,7 +3,7 @@ name: sokol-net
 description: >
   Sokol.NET framework development — use for ANY work in this repo: creating or debugging
   examples, building/running for desktop/Android/iOS/Web, writing or compiling shaders,
-  adding a new C/C++ library under ext/ and generating its C# bindings with bindgen,
+  adding a new C/C++ library under ext/ (details: the sokol-external-modules skill),
   rebuilding native libraries, and developing the framework itself under src/ (sokol
   bindings, Sokol.GUI, Framework/Render2D, imgui). Read BEFORE building, running, or
   editing bindings — the build system and binding generator have non-obvious rules.
@@ -52,6 +52,9 @@ One-time setup: `./register.sh` (writes `~/.sokolnet_config/sokolnet_home`) and
 `git submodule update --init --recursive`.
 
 ## Building & running
+
+Step-by-step skills: `sokol-create-example` (new example / project), `sokol-build` (every platform, types, outputs),
+`sokol-deploy-devices` (install + launch on Android and iOS devices).
 
 `tools/SokolApplicationBuilder` is the orchestrator. Invocation pattern:
 
@@ -111,8 +114,25 @@ For a project OUTSIDE the repo use `--task createproject` instead (template in d
 | Web | browser devtools console; stale-build confusion → docs/Browser-Cache-Issues.md; struct-return crashes → see bindings section |
 
 Debug vs Release matters: NativeAOT Debug codegen is drastically slower — perf symptoms seen only
-in Debug are usually codegen, not your change. Graphics acceptance is visual: build + launch and
-give the user repro steps; the user supplies screenshots (Claude cannot screencapture here).
+in Debug are usually codegen, not your change. Graphics acceptance is visual: build + launch, take
+screenshots and LOOK at them before calling it done.
+
+**⛔ Screenshots: ALWAYS the app's own, through the Sokol.NET API** — on every platform, the desktop
+included. Never OS tools (`screencapture`, `adb screencap`, `idevicescreenshot`, `xcrun simctl io`):
+they grab the wrong window or Space, need permissions, fail with the display off, and don't exist
+on iOS 17+ / web. `src/sokol/ScreenCapture.cs` (GPU readback → PNG, `docs/SCREEN_CAPTURE.md`) is
+compiled into every example already:
+```csharp
+ScreenCapture.Request(path);            // arm the next frame (e.g. on frame N, or from a test switch)
+ScreenCapture.BeginFrame(passAction);   // in place of the swapchain sg_begin_pass
+    ... draw ...
+sg_end_pass();
+ScreenCapture.Commit();                 // in place of sg_commit
+ScreenCapture.Shutdown();               // in Cleanup
+```
+Framework games: `GameApplication.Screenshot(name)`, or launch with `SOKOL_SCREENSHOTS=<seconds>`.
+If an app has no capture hook yet, add one (temporarily, if it's only for this check) — don't fall
+back to an OS screenshot.
 
 Known platform traps (verified, keep in mind when a bug "makes no sense"):
 - `sapp_quit()` is broken on stock Android — this repo's `sokol_app.h` defers shutdown post-frame
@@ -122,31 +142,18 @@ Known platform traps (verified, keep in mind when a bug "makes no sense"):
 - `ma_sound_stop()` (MiniAudio) is not immediate; to silence a node instantly use
   `ma_sound_uninit()` + free.
 
-## Adding a new ext/ library + C# bindings (the bindgen workflow)
+## Adding a new ext/ library + C# bindings
 
-Checklist — all steps required, in order:
+A new native library is a **submodule pointing at the owner's fork on github.com/elix22 (branch `sokol-dev`)**. Its
+build scripts, CI-built `libs/` and generated C# bindings all live in the fork; no upstream code is copied into Sokol.NET.
+Follow the **sokol-external-modules** skill (reference: `ext/box3d`).
 
-1. **Vendor the source:** `git submodule add <url> ext/<lib>` (or copy single-header libs in).
-2. **Compile it natively:** add it to `ext/CMakeLists.txt` (the ONE CMake file; follow the
-   existing per-platform `if (WIN32/APPLE/ANDROID/Emscripten/LINUX)` guards). If the lib is C++
-   or must ship separately (like Assimp/Spine/Ozz), model it as an **optional dynamic library**
-   configured via the example's `Directory.Build.props` instead of bundling into `sokol.c`.
-3. **Register in the generator:** add one row to the `tasks` list in `bindgen/gen.py`:
-   `[ '../ext/<lib>/<header>.h', '<prefix_>', ['<dep_prefix_', …] ]` — prefix = the C symbol
-   prefix to bind; dep prefixes = other bound libs whose types appear in this header.
-   Output goes to `src/sokol/generated/` by default (per-prefix overrides exist in
-   `gen_csharp.py`).
-4. **Generate:** `./scripts/generate-bindings.sh`. This also regenerates the **struct-return
-   wrapper headers** (`ext/sokol_csharp_internal_wrappers.h` and per-lib variants): C functions
-   returning structs **by value cannot be P/Invoked from WASM**, so the generator auto-creates
-   `*_internal(<args>, out*)` C wrappers. A big new lib may need its own
-   `gen_c_<lib>_wrappers_header` output wired in `gen.py` (copy the box2d/miniaudio pattern)
-   and that header `#include`d in the lib's compilation unit.
-5. **Rebuild native libs** for every platform you claim support for (next section) — the
-   wrappers are C code; bindings without rebuilt libs = `EntryPointNotFoundException`.
-6. **Smoke-test per platform**, WASM explicitly — it is the platform the wrappers exist for.
-   Read `docs/C-Internal-Wrappers-Auto-Generation.md` + `docs/WebAssembly-Struct-Return-Workaround.md`
-   before touching any of this machinery.
+`bindgen/gen.py` + `ext/CMakeLists.txt` + `src/sokol/generated/` are for the sokol headers and the libraries already
+built into `sokol.c`. Regenerate them with `./scripts/generate-bindings.sh`.
+⛔ **The binding generator must generate blittable parameters and structs** (no `bool` / `string` marshalling in any
+extern: `bool` → `byte`, strings → pointers, callbacks → `IntPtr`). Fix it in the generator's rules, never by changing a C
+header's types. C functions returning structs by value get
+`*_internal` wrappers for WASM: see `docs/C-Internal-Wrappers-Auto-Generation.md` before touching that machinery.
 
 ## Rebuilding native libraries (only when ext/ C/C++ changed)
 

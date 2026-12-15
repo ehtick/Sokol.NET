@@ -309,6 +309,7 @@ namespace GameEditor.Framework.Renderer.Server
             _tonemapPass.Render(drawn.TexView, hdr ? MathF.Pow(2f, ExposureEV) : 1f, hdr ? TonemapType(Tonemapping) : 0, bloomView, bloom, encoded: !hdr,
                                 aspect: drawn.Width / (float)Math.Max(1, drawn.Height));
             Sprites2D.SpriteRenderSystem.Draw(ECSWorld.Instance, in viewProj, true);
+            Scene.ParticleEffectSystem.Draw(ECSWorld.Instance, in viewProj, true);   // Effekseer's effects (plan M12)
             Text3DRenderer.Draw(ECSWorld.Instance, in viewProj, true);   // text is not tonemapped (G8.4)
             if (DrawScriptLines) ScriptLinesRenderer.Draw(in viewProj);
         }
@@ -1128,6 +1129,20 @@ namespace GameEditor.Framework.Renderer.Server
         public static (int Sprites, int DrawCalls) SpriteStats => (Sprites2D.SpriteRenderSystem.LastSprites, Sprites2D.SpriteRenderSystem.LastDrawCalls);
 
         /// <summary>
+        /// Before a view's pass is opened (outside any pass, after the game's update): the passes the view's 2D skeletons
+        /// need of their own - glow, and slots drawn through layers (overlay, darken … luminosity). The view's
+        /// <see cref="SubmitView"/> / <see cref="EndScene"/> this frame, with the same <paramref name="viewProj"/>, then
+        /// draws them in their sorted place; without this call they are drawn with normal blending and no glow.
+        /// <paramref name="width"/> × <paramref name="height"/>: the pixels of the target the view is drawn into;
+        /// <paramref name="offscreen"/>: an offscreen target (RGBA8 + depth) rather than the swapchain.
+        /// </summary>
+        public static void PrepareView(in Matrix4x4 viewProj, int width, int height, bool offscreen, int viewIndex = 0)
+        {
+            if (!_initialized) return;
+            Sprites2D.SpriteRenderSystem.Prepare(ECSWorld.Instance, in viewProj, width, height, offscreen, viewIndex);
+        }
+
+        /// <summary>
         /// Draws a view of the world into the pass that is open: the meshes, then the sprites (back to front,
         /// tested against the meshes' depth).
         /// </summary>
@@ -1146,6 +1161,7 @@ namespace GameEditor.Framework.Renderer.Server
             if (!_hdrPass)
             {
                 Sprites2D.SpriteRenderSystem.Draw(ECSWorld.Instance, in viewProj, (basePipelineFlags & PipelineFlags.OffscreenRt) != 0);
+                Scene.ParticleEffectSystem.Draw(ECSWorld.Instance, in viewProj, (basePipelineFlags & PipelineFlags.OffscreenRt) != 0);
                 Text3DRenderer.Draw(ECSWorld.Instance, in viewProj, (basePipelineFlags & PipelineFlags.OffscreenRt) != 0);
                 if (DrawScriptLines && (basePipelineFlags & PipelineFlags.OffscreenRt) != 0) ScriptLinesRenderer.Draw(in viewProj);
             }

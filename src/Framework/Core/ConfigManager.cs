@@ -20,6 +20,20 @@ namespace GameEditor.Framework.Core
 
         public static bool HasProject => ProjectFolder != null && Config != null;
 
+        /// <summary>The file of a key below Assets in the open project: <c>Assets/key</c>, else the first of
+        /// <see cref="ProjectConfig.ExtraAssetFolders"/> that holds it, else <c>Assets/key</c> (a new file goes there).</summary>
+        public static string AssetFile(string key)
+        {
+            string assets = Path.Combine(ProjectFolder!, "Assets", key);
+            if (Config is not { ExtraAssetFolders.Count: > 0 } cfg || File.Exists(assets)) return assets;
+            foreach (string folder in cfg.ExtraAssetFolders)
+            {
+                string extra = Path.Combine(ProjectFolder!, folder, key);
+                if (File.Exists(extra)) return extra;
+            }
+            return assets;
+        }
+
         /// <summary>
         /// Reads config.json from <paramref name="projectFolder"/>.
         /// Sets <see cref="ProjectFolder"/> and <see cref="Config"/> on success.
@@ -55,6 +69,7 @@ namespace GameEditor.Framework.Core
                         cfg.Gravity2D = new System.Numerics.Vector2(g2[0].GetSingle(), g2[1].GetSingle());
                 }
                 ReadEnvironment(root, cfg);
+                if (root.TryGetProperty("componentProject", out var cp)) cfg.ComponentProject = cp.GetString() ?? "";
 
                 ProjectFolder = projectFolder;
                 Config = cfg;
@@ -92,6 +107,7 @@ namespace GameEditor.Framework.Core
                         cfg.Gravity2D = new System.Numerics.Vector2(g2[0].GetSingle(), g2[1].GetSingle());
                 }
                 ReadEnvironment(root, cfg);
+                if (root.TryGetProperty("componentProject", out var cp)) cfg.ComponentProject = cp.GetString() ?? "";
 
                 Config = cfg;
                 Logger.Info($"Project config loaded from buffer.");
@@ -161,6 +177,7 @@ namespace GameEditor.Framework.Core
             sb.Append($"  \"environmentShadowAmbient\": {config.EnvironmentShadowAmbient.ToString(CultureInfo.InvariantCulture)},\n");
             sb.Append($"  \"fixedTimestep\": {config.FixedTimestep.ToString(CultureInfo.InvariantCulture)},\n");
             if (config.DevelopmentBuild) sb.Append("  \"developmentBuild\": true,\n");
+            if (!string.IsNullOrEmpty(config.ComponentProject)) sb.Append($"  \"componentProject\": \"{Esc(config.ComponentProject)}\",\n");
             if (!config.HighDpi) sb.Append("  \"highDpi\": false,\n");
             if (config.Services.Count > 0)
             {
@@ -178,6 +195,25 @@ namespace GameEditor.Framework.Core
                     firstSetting = false;
                 }
                 sb.Append("},\n");
+            }
+            if (config.ExtraAssetFolders.Count > 0)
+            {
+                sb.Append("  \"extraAssetFolders\": [");
+                for (int i = 0; i < config.ExtraAssetFolders.Count; i++) sb.Append(i > 0 ? ", " : "").Append('"').Append(Esc(config.ExtraAssetFolders[i])).Append('"');
+                sb.Append("],\n");
+            }
+            if (config.RunInGameArgs.Count > 0 || config.RunInGameEnv.Count > 0)
+            {
+                sb.Append("  \"runInGame\": { \"args\": [");
+                for (int i = 0; i < config.RunInGameArgs.Count; i++) sb.Append(i > 0 ? ", " : "").Append('"').Append(Esc(config.RunInGameArgs[i])).Append('"');
+                sb.Append("], \"env\": {");
+                bool firstEnv = true;
+                foreach (var kv in config.RunInGameEnv)
+                {
+                    sb.Append(firstEnv ? "" : ", ").Append('"').Append(Esc(kv.Key)).Append("\": \"").Append(Esc(kv.Value)).Append('"');
+                    firstEnv = false;
+                }
+                sb.Append("} },\n");
             }
             sb.Append($"  \"environmentAmbientSource\": \"{Esc(config.EnvironmentAmbientSource)}\",\n");
             sb.Append($"  \"environmentAmbientColor\": \"{Esc(config.EnvironmentAmbientColor)}\",\n");
@@ -263,6 +299,15 @@ namespace GameEditor.Framework.Core
                 foreach (var e in svc.EnumerateArray()) if (e.GetString() is { Length: > 0 } id && !cfg.Services.Contains(id)) cfg.Services.Add(id);
             if (root.TryGetProperty("serviceSettings", out var sst) && sst.ValueKind == JsonValueKind.Object)
                 foreach (var p in sst.EnumerateObject()) cfg.ServiceSettings[p.Name] = p.Value.GetString() ?? "";
+            if (root.TryGetProperty("extraAssetFolders", out var xaf) && xaf.ValueKind == JsonValueKind.Array)
+                foreach (var e in xaf.EnumerateArray()) if (e.GetString() is { Length: > 0 } f) cfg.ExtraAssetFolders.Add(f);
+            if (root.TryGetProperty("runInGame", out var rig) && rig.ValueKind == JsonValueKind.Object)
+            {
+                if (rig.TryGetProperty("args", out var ra) && ra.ValueKind == JsonValueKind.Array)
+                    foreach (var e in ra.EnumerateArray()) if (e.GetString() is { } a) cfg.RunInGameArgs.Add(a);
+                if (rig.TryGetProperty("env", out var re) && re.ValueKind == JsonValueKind.Object)
+                    foreach (var p in re.EnumerateObject()) cfg.RunInGameEnv[p.Name] = p.Value.GetString() ?? "";
+            }
             if (root.TryGetProperty("environmentAmbientSource", out var eas)) cfg.EnvironmentAmbientSource = eas.GetString() ?? cfg.EnvironmentAmbientSource;
             if (root.TryGetProperty("environmentAmbientColor", out var eac))  cfg.EnvironmentAmbientColor  = eac.GetString() ?? cfg.EnvironmentAmbientColor;
             if (root.TryGetProperty("environmentAmbientEnergy", out var eae) && eae.TryGetSingle(out var aev)) cfg.EnvironmentAmbientEnergy = aev;

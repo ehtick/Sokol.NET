@@ -15,6 +15,7 @@ namespace GameEditor.Framework.Scene
         {
             RegisterComponentExtension("Sprite", WriteSprite, ReadSprite, static (w, e) => w.RemoveComponent<SpriteRenderer>(e));
             RegisterComponentExtension("SpriteAnim", WriteSpriteAnim, ReadSpriteAnim, static (w, e) => w.RemoveComponent<SpriteAnimator>(e));
+            RegisterComponentExtension("Skeleton2D", WriteSkeleton2D, ReadSkeleton2D, static (w, e) => w.RemoveComponent<Skeleton2DRenderer>(e));
             RegisterComponentExtension("Tilemap", WriteTilemap, ReadTilemap, static (w, e) => w.RemoveComponent<TilemapRenderer>(e));
             RegisterComponentExtension("Body2D", WriteBody2D, ReadBody2D, static (w, e) => w.RemoveComponent<Body2D>(e));
             RegisterComponentExtension("AudioSource", WriteAudioSource, ReadAudioSource, static (w, e) => w.RemoveComponent<AudioSource>(e));
@@ -35,6 +36,7 @@ namespace GameEditor.Framework.Scene
             RegisterLodGroup();   // Phase H E6
             RegisterComponentExtension("AnimationPlayer", WriteAnimationPlayer, ReadAnimationPlayer, static (w, e) => w.RemoveComponent<AnimationPlayer>(e));
             RegisterComponentExtension("Text3D", WriteText3D, ReadText3D, static (w, e) => w.RemoveComponent<Text3D>(e));
+            RegisterComponentExtension("ParticleEffect", WriteParticleEffect, ReadParticleEffect, static (w, e) => w.RemoveComponent<ParticleEffect>(e));
             RegisterComponentExtension("Animator",
                 static (w, e) => w.TryGetComponent<ECS.Components.Animator>(e, out var a) ? "{\"Controller\":\"" + Esc(a.Controller ?? "") + "\"}" : null,
                 static (w, e, el, resolve) => w.AddComponent(e, new ECS.Components.Animator { Controller = el.TryGetProperty("Controller", out var c) ? c.GetString() ?? "" : "" }),
@@ -107,6 +109,55 @@ namespace GameEditor.Framework.Scene
             if (el.TryGetProperty("Max", out var max) && max.ValueKind == JsonValueKind.Number) a.MaxDistance = MathF.Max(a.MinDistance, max.GetSingle());
             if (el.TryGetProperty("Rolloff", out var roll) && Enum.TryParse(roll.GetString(), true, out AudioRolloff rolloff)) a.Rolloff = rolloff;
             world.AddComponent(e, a);
+        }
+
+        // {"File":"Effects/Laser01.efkefc","OnStart":true,"Loop":true,"Speed":1,"Scale":1,"Color":[1,1,1,1],"Vis":true}
+        private static string? WriteParticleEffect(ECSWorld world, Frent.Entity e)
+        {
+            if (!world.TryGetComponent<ParticleEffect>(e, out var p)) return null;
+            return "{\"File\":\"" + Esc(p.Effect ?? "") + "\",\"OnStart\":" + (p.PlayOnStart ? "true" : "false") + ",\"Loop\":" + (p.Loop ? "true" : "false")
+                 + ",\"Speed\":" + F(p.Speed) + ",\"Scale\":" + F(p.Scale) + ",\"Color\":" + Four(p.Color) + ",\"Vis\":" + (p.Visible ? "true" : "false") + "}";
+        }
+
+        private static void ReadParticleEffect(ECSWorld world, Frent.Entity e, JsonElement el, Func<int, Frent.Entity> resolve)
+        {
+            var p = ParticleEffect.Default;
+            p.Effect = Text(el, "File", "");
+            if (el.TryGetProperty("OnStart", out var on) && on.ValueKind is JsonValueKind.True or JsonValueKind.False) p.PlayOnStart = on.GetBoolean();
+            if (el.TryGetProperty("Loop", out var loop) && loop.ValueKind is JsonValueKind.True or JsonValueKind.False) p.Loop = loop.GetBoolean();
+            p.Speed = Number(el, "Speed", p.Speed);
+            p.Scale = Number(el, "Scale", p.Scale);
+            Four(el, "Color", ref p.Color);
+            if (el.TryGetProperty("Vis", out var vis) && vis.ValueKind is JsonValueKind.True or JsonValueKind.False) p.Visible = vis.GetBoolean();
+            world.AddComponent(e, p);
+        }
+
+        // {"File":"Skeletons/pip.rigb","Anim":"idle","Skin":"","Loop":true,"Speed":1,"Color":[1,1,1,1],"Layer":0,"Order":0,"Vis":true,"PPU":100,"Bill":0}
+        private static string? WriteSkeleton2D(ECSWorld world, Frent.Entity e)
+        {
+            if (!world.TryGetComponent<Skeleton2DRenderer>(e, out var s)) return null;
+            return "{\"File\":\"" + Esc(s.Skeleton ?? "") + "\",\"Anim\":\"" + Esc(s.Animation ?? "") + "\",\"Skin\":\"" + Esc(s.Skin ?? "")
+                 + "\",\"Loop\":" + (s.Loop ? "true" : "false") + ",\"Speed\":" + F(s.Speed) + ",\"Color\":" + Four(s.Color)
+                 + ",\"Layer\":" + s.Layer + ",\"Order\":" + s.Order + ",\"Vis\":" + (s.Visible ? "true" : "false")
+                 + ",\"PPU\":" + F(s.PixelsPerUnit) + ",\"Bill\":" + (int)s.Billboard + "}";
+        }
+
+        private static void ReadSkeleton2D(ECSWorld world, Frent.Entity e, JsonElement el, Func<int, Frent.Entity> resolve)
+        {
+            var s = Skeleton2DRenderer.Default;
+            s.Skeleton = Text(el, "File", "");
+            s.Animation = Text(el, "Anim", "");
+            s.Skin = Text(el, "Skin", "");
+            if (el.TryGetProperty("Loop", out var loop) && loop.ValueKind is JsonValueKind.True or JsonValueKind.False) s.Loop = loop.GetBoolean();
+            s.Speed = Number(el, "Speed", s.Speed);
+            Four(el, "Color", ref s.Color);
+            s.Layer = (int)Number(el, "Layer", 0);
+            s.Order = (int)Number(el, "Order", 0);
+            if (el.TryGetProperty("Vis", out var vis) && vis.ValueKind is JsonValueKind.True or JsonValueKind.False) s.Visible = vis.GetBoolean();
+            s.PixelsPerUnit = Number(el, "PPU", s.PixelsPerUnit);
+            if (s.PixelsPerUnit <= 0) s.PixelsPerUnit = Skeleton2DRenderer.DefaultPixelsPerUnit;
+            s.Billboard = (Skeleton2DBillboard)Math.Clamp((int)Number(el, "Bill", 0), 0, 2);
+            world.AddComponent(e, s);
         }
 
         private static string? WriteSprite(ECSWorld world, Frent.Entity e)

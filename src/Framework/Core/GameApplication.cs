@@ -70,10 +70,21 @@ namespace GameEditor.Framework.Core
 
         static void RegisterAvailableGameBehaviours()
         {
+            // a 2D file naming a script class the game has not registered: said once, in the log (plan M11)
+            Anim2D.Scripts.Warned += m => Logger.Warning(m);
+            // particle effects on 2D bones play in Effekseer, which starts with the first effect (plan M12)
+            Sokol.Effects.EffekseerAnim2D.Install();
+            // and their sounds play through the game's audio (a sound in space fades with its distance from the listener)
+            Sokol.Effects.EffekseerSystem.SoundPlayer ??= PlayEffectSound;
 #if !GAME_EDITOR && ! __ANDROID__ && !__IOS__
             // The game's own components and systems ([GameComponent], [GameSystem]): by reflection only when no generated code
             // registered them (GAME_COMPONENTS_SYSTEMS_DESIGN §5: a game compiled ahead of time - phones, the published desktop
             // app, the web - has it).
+            // Anim2D script classes (plan M11): any the generated registry did not register (a stale one) by reflection
+            foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+                if (!assembly.IsDynamic && assembly.GetName().Name is { } sn && !sn.StartsWith("System", StringComparison.Ordinal)
+                    && !sn.StartsWith("Microsoft", StringComparison.Ordinal) && sn != "GameEditor.Framework")
+                    Anim2DScriptsReflection.Register(assembly);
             if (!GameComponents.Generated)
                 foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
                     if (!assembly.IsDynamic && assembly.GetName().Name is { } an && !an.StartsWith("System", StringComparison.Ordinal)
@@ -257,6 +268,7 @@ namespace GameEditor.Framework.Core
         public static void Update(float deltaTime)
         {
             SFilesystem.Update();
+            Sokol.Effects.EffekseerSystem.Update(deltaTime);   // particle effects (nothing until the first one plays)
             Diagnostics.PlayerLink.Update();   // G11.1: the editor's lines, on this thread
             SceneManager.TickLoadTimes();      // how long the scene took to load, once it has every file (G12.1)
 
@@ -326,6 +338,7 @@ namespace GameEditor.Framework.Core
                 // G8.3: a tone curve or an exposure (G8.9: or a post effect) — the scene into an HDR target, tonemapped into the scene target
                 // (its depth kept for the sprites drawn after), copied to the swapchain under the game's UI.
                 _sceneTarget.Resize(sw, sh);
+                RenderingServer.PrepareView(viewProj, sw, sh, offscreen: true);   // the 2D skeletons' glow and layers, before the pass
                 var flags = RenderingServer.BeginScene(_sceneTarget, clear.colors[0].clear_value);
                 RenderingServer.RenderSkybox(viewProj, offscreen: true, hdr: RenderingServer.HdrActive);
                 RenderingServer.SubmitView(viewProj, flags, allowShadowPassRendering: false, csm: csm);
@@ -343,6 +356,7 @@ namespace GameEditor.Framework.Core
                 if (width > 0 && height > 0)
                 {
                     _sceneTarget.Resize(sw, sh);
+                    RenderingServer.PrepareView(viewProj, sw, sh, offscreen: true);
 
                     Sokol.SG.sg_begin_pass(_sceneTarget.MakePass(clear.colors[0].clear_value));
                     RenderingServer.RenderSkybox(viewProj, offscreen: true);
@@ -362,6 +376,7 @@ namespace GameEditor.Framework.Core
             }
             else
             {
+                RenderingServer.PrepareView(viewProj, width, height, offscreen: false);
                 Sokol.ScreenCapture.BeginFrame(clear);     // the swapchain - or, once after Screenshot(), a picture of the frame
                 RenderingServer.RenderSkybox(viewProj, offscreen: false);
                 RenderingServer.SubmitView(viewProj, PipelineFlags.None, allowShadowPassRendering: false, csm: csm);
@@ -547,6 +562,8 @@ namespace GameEditor.Framework.Core
         {
             SaveData.Save();
             Sound.Audio.Shutdown();
+            Sokol.Effects.EffekseerAnim2D.Uninstall();
+            Sokol.Effects.EffekseerSystem.Shutdown();
             SFilesystem.Shutdown();
             ScriptSystem.StopAll();
             Screen.Shutdown();
@@ -570,6 +587,18 @@ namespace GameEditor.Framework.Core
                 _                => "[INFO]  "
             };
             Console.WriteLine(pfx + msg);
+        }
+
+        /// <summary>A sound an Effekseer effect plays (plan M12), through the game's audio.</summary>
+        public static void PlayEffectSound(Sokol.Effects.EffekseerSoundPlay p)
+        {
+            float volume = p.Volume;
+            if (p.Is3D && p.Distance > 0)
+            {
+                var (listener, _) = Sound.Audio.Listener(ECS.ECSWorld.Instance);
+                volume *= Sound.Audio.Rolloff(System.Numerics.Vector3.Distance(listener, p.Position), 0f, p.Distance, ECS.Components.AudioRolloff.Linear);
+            }
+            if (volume > 0.001f) Sound.Audio.PlaySound(p.Key, volume, p.Pitch);
         }
     }
 }

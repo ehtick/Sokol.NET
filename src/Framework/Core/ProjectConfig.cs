@@ -27,11 +27,26 @@ namespace GameEditor.Framework.Core
         public float  EnvironmentShadowAmbient { get; set; } = 0.4f;           // 0=physical, 1=shadows fully darken IBL ambient
         public float  FixedTimestep { get; set; } = 0.02f;                     // G10: Time.FixedDeltaTime (Project Settings ▸ Time)
         public bool   DevelopmentBuild { get; set; }                           // G11.1: a built game opens the player link (Build & Deploy)
+        /// <summary>
+        /// The project whose [GameComponent] types the editor builds and loads, relative to the project folder
+        /// ("componentProject": "LevelKit/LevelKit.csproj"); empty: the game's own .csproj. For a game that is not built
+        /// on the Framework: its level kinds live in a small editor-only project, the shipped game never references it.
+        /// </summary>
+        public string ComponentProject { get; set; } = "";
         /// <summary>Project Settings ▸ High DPI: the game drawn at the screen's full resolution (a Retina Mac, a phone, a web page on
         /// a high-density screen); off: at its points, cheaper and softer. Written into the app file's sokol_main by the editor.</summary>
         public bool   HighDpi { get; set; } = true;
         public List<string> Services { get; set; } = new();                    // G9: the game services added (speech, share, ...)
         public Dictionary<string, string> ServiceSettings { get; set; } = new(); // G9: their settings (AdMob ids, product ids, ...)
+        /// <summary>Editor ▸ Run in game: the arguments and environment the editor starts the built game with. Placeholders
+        /// {scene} (the open scene's path below Assets), {sceneName} (its name without extension), {viewX} / {viewY} (the
+        /// Scene view's centre in world units). The game itself never reads them.</summary>
+        public List<string> RunInGameArgs { get; set; } = new();
+        /// <summary>Folders beside Assets (<c>DevAssets</c>) whose files the editor reads and writes under the same keys as
+        /// Assets' own, when Assets has no such file: a game's development files (a test level), which its own build packs
+        /// only into its development builds. The game itself never reads this.</summary>
+        public List<string> ExtraAssetFolders { get; set; } = new();
+        public Dictionary<string, string> RunInGameEnv { get; set; } = new();
         public string EnvironmentAmbientSource { get; set; } = "sky";         // "sky" | "color" | "disabled"
         public string EnvironmentAmbientColor  { get; set; } = "0.1 0.1 0.1"; // "r g b", used by "color"
         public float  EnvironmentAmbientEnergy { get; set; } = 1f;
